@@ -1,7 +1,13 @@
 import type { Page, FrameLocator } from '@playwright/test';
 import { createTestHostServer } from '../server.js';
 import { DEFAULT_CHAIN } from '../networks.js';
-import type { ChatBot, ChatMessageLogEntry, ChatRoom, CreateTestHostOptions, DevAccountName, HexString, LoginBehavior, NavigationLogEntry, NotificationLogEntry, PaymentLogEntry, PaymentTopUpBehavior, PermissionBehavior, PermissionLogEntry, PreimageEntry, SigningLogEntry, StatementSubmissionLogEntry, TestHostAPI, Theme, ThemeInput } from '../types.js';
+import type { ChainEntry, ChatActionInput, ChatBot, ChatMessageLogEntry, ChatRoom, CreateTestHostOptions, DevAccountName, DevicePermissionStatus, HexString, HostDevicePermissionRequest, InitialBehaviors, InitialState, NavigationLogEntry, NotificationLogEntry, PermissionLogEntry, PreimageEntry, SigningLogEntry, TestHostAPI, Theme, ThemeInput, UserConfirmationLogEntry } from '../types.js';
+
+/**
+ * What the fixture's behaviour setters accept. A `Behavior`'s function form
+ * cannot cross `page.evaluate`, so it is in-page only — via `window.__TEST_HOST__`.
+ */
+export type FixtureBehavior = 'approve-all' | 'reject-all';
 
 export interface TestHost {
   /** The host page (contains the iframe) */
@@ -10,11 +16,19 @@ export interface TestHost {
   /** FrameLocator for the embedded product iframe */
   productFrame(): FrameLocator;
 
-  /** Dispose container and recreate with a single account (iframe reloads) */
-  switchAccount(name: DevAccountName): Promise<void>;
+  /**
+   * Re-mint the host session under one account, matched case-insensitively
+   * against the configured `accounts` (an unknown dev name falls back to
+   * `'bob'` → `//Bob`). The product iframe is NOT reloaded and the product is
+   * not told — reload the page yourself if it must re-initialise.
+   */
+  switchAccount(name: DevAccountName | (string & {})): Promise<void>;
 
-  /** Dispose container and recreate with multiple accounts (iframe reloads) */
-  setAccounts(names: DevAccountName[]): Promise<void>;
+  /**
+   * Replace the whole roster. The FIRST name becomes the active identity and is
+   * the only account that signs; the rest are later `switchAccount` targets.
+   */
+  setAccounts(names: Array<DevAccountName | (string & {})>): Promise<void>;
 
   /** All auto-signed payloads since last clear */
   getSigningLog(): Promise<SigningLogEntry[]>;
@@ -22,8 +36,8 @@ export interface TestHost {
   /** Clear the signing log */
   clearSigningLog(): Promise<void>;
 
-  /** Set how the host responds to remote permission requests */
-  setPermissionBehavior(behavior: PermissionBehavior): Promise<void>;
+  /** Set how the host responds to remote permission requests. */
+  setPermissionBehavior(behavior: FixtureBehavior): Promise<void>;
 
   /** Pre-grant a permission without the product requesting it */
   grantPermission(tag: string): Promise<void>;
@@ -34,14 +48,23 @@ export interface TestHost {
   /** List currently granted permissions */
   getGrantedPermissions(): Promise<string[]>;
 
-  /** Enable or disable permission enforcement on signing (default: enabled) */
-  setEnforcePermissions(enforce: boolean): Promise<void>;
-
   /** Get the log of all permission requests and their outcomes */
   getPermissionLog(): Promise<PermissionLogEntry[]>;
 
   /** Clear the permission log */
   clearPermissionLog(): Promise<void>;
+
+  /**
+   * Force the OS status `permissionStatus.devicePermissionStatus` reports for
+   * one device permission; `undefined` restores the default status.
+   */
+  setDevicePermissionStatus(
+    type: HostDevicePermissionRequest,
+    status: DevicePermissionStatus | undefined,
+  ): Promise<void>;
+
+  /** The forced device-permission statuses currently in effect. */
+  getDevicePermissionStatuses(): Promise<Record<string, DevicePermissionStatus>>;
 
   /** Get the log of navigation attempts from the product */
   getNavigationLog(): Promise<NavigationLogEntry[]>;
@@ -65,10 +88,16 @@ export interface TestHost {
   getChatMessageLog(): Promise<ChatMessageLogEntry[]>;
 
   /** Clear all chat state (rooms, bots, messages, subscribers) */
-  clearChatState(): Promise<void>;
+  clearChat(): Promise<void>;
 
-  /** Inject an incoming chat action (peer message) into the product */
-  injectChatAction(action: { roomId: string; peer: string; payload: unknown }): Promise<void>;
+  /** Add a chat room without the product creating it; live subscribers are notified. */
+  seedChatRoom(room: ChatRoom): Promise<void>;
+
+  /** Add a chat bot without the product registering it. */
+  seedChatBot(bot: ChatBot): Promise<void>;
+
+  /** Inject an incoming chat action into the product; rejects if it could not be delivered. */
+  injectChatAction(action: ChatActionInput): Promise<void>;
 
   /** List preimages known to the test host (submitted + seeded) */
   getPreimages(): Promise<PreimageEntry[]>;
@@ -79,74 +108,101 @@ export interface TestHost {
   /** Clear all preimages */
   clearPreimages(): Promise<void>;
 
-  /** Get the log of statements submitted by the product */
-  getSubmittedStatements(): Promise<StatementSubmissionLogEntry[]>;
-
-  /** Inject a statement into the store; delivers to matching subscribers */
-  injectStatement(statement: unknown): Promise<void>;
-
-  /** Clear all statements */
-  clearStatements(): Promise<void>;
-
-  /**
-   * Get the current theme as the upstream struct (`{ name, variant }`).
-   * Use `theme.variant` for the light/dark sub-mode (`'Light' | 'Dark'`).
-   */
+  /** Get the current theme; `theme.variant` is the light/dark sub-mode. */
   getTheme(): Promise<Theme>;
 
-  /**
-   * Set the theme and notify subscribers.
-   *
-   * Accepts `'light' | 'dark'` (mapped to the host's `Default` theme with
-   * the matching variant) or the full `{ name, variant }` struct.
-   */
+  /** Set the theme and notify subscribers. `'light' | 'dark'` map to the host's `Default` theme. */
   setTheme(theme: ThemeInput): Promise<void>;
 
-  /** Set how the host responds to login requests */
-  setLoginBehavior(behavior: LoginBehavior): Promise<void>;
+  /** The BCP 47 tag the host reports to products. */
+  getLocale(): Promise<string>;
 
-  /** Whether the product is currently authenticated */
-  getIsAuthenticated(): Promise<boolean>;
+  /** Replace the reported locale; live subscribers are notified. */
+  setLocale(languageTag: string): Promise<void>;
 
-  /** Simulate user disconnect (unauthenticated state) */
-  simulateDisconnect(): Promise<void>;
+  /** Set how the host answers `confirmUserAction`. */
+  setUserConfirmationBehavior(behavior: FixtureBehavior): Promise<void>;
 
-  /** Simulate user reconnect (authenticated state) */
-  simulateReconnect(): Promise<void>;
+  /** Every review the core asked the host to confirm. */
+  getUserConfirmationLog(): Promise<UserConfirmationLogEntry[]>;
 
-  /** Set the mock payment balance */
-  setPaymentBalance(amount: bigint): Promise<void>;
+  /** Drop the confirmation log. */
+  clearUserConfirmationLog(): Promise<void>;
 
-  /** Get the log of payment operations */
-  getPaymentLog(): Promise<PaymentLogEntry[]>;
+  /** Set how the host answers `navigateTo`. */
+  setNavigationBehavior(behavior: FixtureBehavior): Promise<void>;
 
-  /** Clear the payment log */
-  clearPaymentLog(): Promise<void>;
+  /** Set how the host answers `pushNotification`. */
+  setNotificationBehavior(behavior: FixtureBehavior): Promise<void>;
+
+  /** Force `featureSupported` for one feature tag; `undefined` restores the derived answer. */
+  setFeatureSupport(feature: string, supported: boolean | undefined): Promise<void>;
+
+  /** The forced answers currently in effect. */
+  getFeatureSupport(): Promise<Record<string, boolean>>;
+
+  /** Replace the advertised chain set; `undefined` restores the derived one. */
+  setSupportedChains(chains: ChainEntry[] | undefined): Promise<void>;
+
+  /** The chain set in effect — the override if one is set, the derived one otherwise. */
+  getSupportedChains(): Promise<ChainEntry[]>;
 
   /**
-   * Set how the host responds to `paymentTopUp` (default `'ok'`). Use
-   * `{ type: 'partial', credited }` to drive products through the RFC-0021
-   * `PartialPayment` error path; the balance is bumped by `credited` and the
-   * call rejects with `PaymentTopUpErr.PartialPayment({ credited })`.
+   * Pre-populate one product-storage entry; the value is stored as UTF-8. The
+   * core namespaces keys per product, so `key` must be one `getProductStorage()`
+   * reported — a product-level key it never wrote is not resolvable here.
    */
-  setPaymentTopUpBehavior(behavior: PaymentTopUpBehavior): Promise<void>;
+  seedProductStorage(key: string, value: string): Promise<void>;
 
-  /** Manually set a payment's status and notify subscribers */
-  simulatePaymentStatus(paymentId: string, status: { tag: string; value?: string }): Promise<void>;
+  /** Every product-storage entry, decoded as UTF-8. */
+  getProductStorage(): Promise<Record<string, string>>;
 
-  /** Wait until the product-sdk has connected to the host container */
+  /** Drop every product-storage entry. */
+  clearProductStorage(): Promise<void>;
+
+  /**
+   * Wait until the product has actually talked to the host. This is the
+   * readiness gate — `window.__TEST_HOST__` says nothing about the product.
+   */
   waitForConnection(timeout?: number): Promise<void>;
+
+  /**
+   * The product connection. Prefer `waitForConnection()` as a gate; read this
+   * when a test needs to assert the product went quiet.
+   */
+  getConnectionStatus(): Promise<string>;
+
+  /**
+   * The host's own session, which is what carries local signing: a switch that
+   * leaves this `'disconnected'` means no signature will ever come back.
+   */
+  getChainStatus(): Promise<string>;
 }
 
 export interface TestHostFixtureOptions {
   /** URL of the product to test */
   productUrl: string;
-  /** Initial accounts — dev names or custom { name, uri } (default: ['alice']) */
+  /**
+   * dotNS identifier the product runs as (default `'test-product.dot'`); see
+   * `CreateTestHostOptions.productId`.
+   */
+  productId?: CreateTestHostOptions['productId'];
+  /**
+   * The account roster (default `['alice']`). The FIRST entry is the active
+   * identity and the only account that signs.
+   */
   accounts?: CreateTestHostOptions['accounts'];
   /** Networks the host can route (default: [PASEO_ASSET_HUB]) */
   networks?: CreateTestHostOptions['networks'];
-  /** Map product account requests to specific accounts (see CreateTestHostOptions.productAccounts) */
+  /** Map a product's account subtree to a specific account, keyed by the bare
+   * product id (see `CreateTestHostOptions.productAccounts`) */
   productAccounts?: CreateTestHostOptions['productAccounts'];
+  /** Default `'App'`; set `'Worker'` to exercise chat, which the core serves for no other kind. */
+  executionKind?: CreateTestHostOptions['executionKind'];
+  /** Host state applied before the product loads. */
+  initialState?: InitialState;
+  /** Decision policies applied before the product loads. */
+  behaviors?: InitialBehaviors;
 }
 
 export function createTestHostFixture(defaults: TestHostFixtureOptions) {
@@ -154,14 +210,19 @@ export function createTestHostFixture(defaults: TestHostFixtureOptions) {
     testHost: async ({ page }: { page: Page }, use: (fixture: TestHost) => Promise<void>) => {
       const server = await createTestHostServer({
         productUrl: defaults.productUrl,
+        productId: defaults.productId,
         accounts: defaults.accounts ?? ['alice'],
         networks: defaults.networks ?? [DEFAULT_CHAIN],
         productAccounts: defaults.productAccounts,
+        executionKind: defaults.executionKind,
+        initialState: defaults.initialState,
+        behaviors: defaults.behaviors,
       });
 
       await page.goto(server.url);
 
-      // Wait for browser runtime to finish async init (cryptoWaitReady + container setup)
+      // The control plane is published last, so this gates on the HOST being
+      // up. The product is a separate gate — `waitForConnection()`.
       await page.waitForFunction(() => !!window.__TEST_HOST__, { timeout: 30_000 });
 
       const testHost: TestHost = {
@@ -171,15 +232,15 @@ export function createTestHostFixture(defaults: TestHostFixtureOptions) {
           return page.frameLocator('#product-frame');
         },
 
-        async switchAccount(name: DevAccountName) {
+        // `page.evaluate` awaits the host's own promise, which resolves once
+        // the session is active and the provider replaced. Nothing further to
+        // wait on: the iframe is deliberately never reloaded.
+        async switchAccount(name: DevAccountName | (string & {})) {
           await page.evaluate((n) => window.__TEST_HOST__.switchAccount(n), name);
-          // Wait for iframe to reload
-          await page.frameLocator('#product-frame').locator('body').waitFor({ state: 'attached' });
         },
 
-        async setAccounts(names: DevAccountName[]) {
+        async setAccounts(names: Array<DevAccountName | (string & {})>) {
           await page.evaluate((n) => window.__TEST_HOST__.setAccounts(n), names);
-          await page.frameLocator('#product-frame').locator('body').waitFor({ state: 'attached' });
         },
 
         async getSigningLog() {
@@ -190,7 +251,7 @@ export function createTestHostFixture(defaults: TestHostFixtureOptions) {
           await page.evaluate(() => window.__TEST_HOST__.clearSigningLog());
         },
 
-        async setPermissionBehavior(behavior: PermissionBehavior) {
+        async setPermissionBehavior(behavior: FixtureBehavior) {
           await page.evaluate((b) => window.__TEST_HOST__.setPermissionBehavior(b), behavior);
         },
 
@@ -206,16 +267,26 @@ export function createTestHostFixture(defaults: TestHostFixtureOptions) {
           return page.evaluate(() => window.__TEST_HOST__.getGrantedPermissions());
         },
 
-        async setEnforcePermissions(enforce: boolean) {
-          await page.evaluate((e) => window.__TEST_HOST__.setEnforcePermissions(e), enforce);
-        },
-
         async getPermissionLog() {
           return page.evaluate(() => window.__TEST_HOST__.getPermissionLog());
         },
 
         async clearPermissionLog() {
           await page.evaluate(() => window.__TEST_HOST__.clearPermissionLog());
+        },
+
+        async setDevicePermissionStatus(
+          type: HostDevicePermissionRequest,
+          status: DevicePermissionStatus | undefined,
+        ) {
+          await page.evaluate(
+            (args) => window.__TEST_HOST__.setDevicePermissionStatus(args.type, args.status),
+            { type, status },
+          );
+        },
+
+        async getDevicePermissionStatuses() {
+          return page.evaluate(() => window.__TEST_HOST__.getDevicePermissionStatuses());
         },
 
         async getNavigationLog() {
@@ -246,11 +317,21 @@ export function createTestHostFixture(defaults: TestHostFixtureOptions) {
           return page.evaluate(() => window.__TEST_HOST__.getChatMessageLog());
         },
 
-        async clearChatState() {
-          await page.evaluate(() => window.__TEST_HOST__.clearChatState());
+        async clearChat() {
+          await page.evaluate(() => window.__TEST_HOST__.clearChat());
         },
 
-        async injectChatAction(action: { roomId: string; peer: string; payload: unknown }) {
+        async seedChatRoom(room: ChatRoom) {
+          await page.evaluate((r) => window.__TEST_HOST__.seedChatRoom(r), room);
+        },
+
+        async seedChatBot(bot: ChatBot) {
+          await page.evaluate((b) => window.__TEST_HOST__.seedChatBot(b), bot);
+        },
+
+        async injectChatAction(action: ChatActionInput) {
+          // Returning the host's promise makes a delivery failure surface here
+          // rather than in the page console.
           await page.evaluate((a) => window.__TEST_HOST__.injectChatAction(a), action);
         },
 
@@ -269,18 +350,6 @@ export function createTestHostFixture(defaults: TestHostFixtureOptions) {
           await page.evaluate(() => window.__TEST_HOST__.clearPreimages());
         },
 
-        async getSubmittedStatements() {
-          return page.evaluate(() => window.__TEST_HOST__.getSubmittedStatements());
-        },
-
-        async injectStatement(statement: unknown) {
-          await page.evaluate((s) => window.__TEST_HOST__.injectStatement(s), statement);
-        },
-
-        async clearStatements() {
-          await page.evaluate(() => window.__TEST_HOST__.clearStatements());
-        },
-
         async getTheme() {
           return page.evaluate(() => window.__TEST_HOST__.getTheme());
         },
@@ -289,55 +358,63 @@ export function createTestHostFixture(defaults: TestHostFixtureOptions) {
           await page.evaluate((t) => window.__TEST_HOST__.setTheme(t), theme);
         },
 
-        async setLoginBehavior(behavior: LoginBehavior) {
-          await page.evaluate((b) => window.__TEST_HOST__.setLoginBehavior(b), behavior);
+        async getLocale() {
+          return page.evaluate(() => window.__TEST_HOST__.getLocale());
         },
 
-        async getIsAuthenticated() {
-          return page.evaluate(() => window.__TEST_HOST__.getIsAuthenticated());
+        async setLocale(languageTag: string) {
+          await page.evaluate((tag) => window.__TEST_HOST__.setLocale(tag), languageTag);
         },
 
-        async simulateDisconnect() {
-          await page.evaluate(() => window.__TEST_HOST__.simulateDisconnect());
+        async setUserConfirmationBehavior(behavior: FixtureBehavior) {
+          await page.evaluate((b) => window.__TEST_HOST__.setUserConfirmationBehavior(b), behavior);
         },
 
-        async simulateReconnect() {
-          await page.evaluate(() => window.__TEST_HOST__.simulateReconnect());
+        async getUserConfirmationLog() {
+          return page.evaluate(() => window.__TEST_HOST__.getUserConfirmationLog());
         },
 
-        async setPaymentBalance(amount: bigint) {
-          // BigInt can't be serialized by Playwright evaluate, pass as string
-          await page.evaluate((a) => window.__TEST_HOST__.setPaymentBalance(BigInt(a)), amount.toString());
+        async clearUserConfirmationLog() {
+          await page.evaluate(() => window.__TEST_HOST__.clearUserConfirmationLog());
         },
 
-        async getPaymentLog() {
-          return page.evaluate(() => window.__TEST_HOST__.getPaymentLog());
+        async setNavigationBehavior(behavior: FixtureBehavior) {
+          await page.evaluate((b) => window.__TEST_HOST__.setNavigationBehavior(b), behavior);
         },
 
-        async clearPaymentLog() {
-          await page.evaluate(() => window.__TEST_HOST__.clearPaymentLog());
+        async setNotificationBehavior(behavior: FixtureBehavior) {
+          await page.evaluate((b) => window.__TEST_HOST__.setNotificationBehavior(b), behavior);
         },
 
-        async setPaymentTopUpBehavior(behavior: PaymentTopUpBehavior) {
-          // BigInt isn't structured-cloneable across page.evaluate; serialize partial.credited.
-          const wire =
-            typeof behavior === 'string' || behavior.type !== 'partial'
-              ? behavior
-              : { type: 'partial' as const, credited: behavior.credited.toString() };
-          await page.evaluate((b) => {
-            const hydrated =
-              typeof b === 'string' || b.type !== 'partial'
-                ? b
-                : { type: 'partial' as const, credited: BigInt(b.credited) };
-            window.__TEST_HOST__.setPaymentTopUpBehavior(hydrated);
-          }, wire);
-        },
-
-        async simulatePaymentStatus(paymentId: string, status: { tag: string; value?: string }) {
+        async setFeatureSupport(feature: string, supported: boolean | undefined) {
           await page.evaluate(
-            ([id, s]) => window.__TEST_HOST__.simulatePaymentStatus(id, s),
-            [paymentId, status] as const,
+            (args) => window.__TEST_HOST__.setFeatureSupport(args.feature, args.supported),
+            { feature, supported },
           );
+        },
+
+        async getFeatureSupport() {
+          return page.evaluate(() => window.__TEST_HOST__.getFeatureSupport());
+        },
+
+        async setSupportedChains(chains: ChainEntry[] | undefined) {
+          await page.evaluate((c) => window.__TEST_HOST__.setSupportedChains(c), chains);
+        },
+
+        async getSupportedChains() {
+          return page.evaluate(() => window.__TEST_HOST__.getSupportedChains());
+        },
+
+        async seedProductStorage(key: string, value: string) {
+          await page.evaluate((args) => window.__TEST_HOST__.seedProductStorage(args.key, args.value), { key, value });
+        },
+
+        async getProductStorage() {
+          return page.evaluate(() => window.__TEST_HOST__.getProductStorage());
+        },
+
+        async clearProductStorage() {
+          await page.evaluate(() => window.__TEST_HOST__.clearProductStorage());
         },
 
         async waitForConnection(timeout = 30_000) {
@@ -346,18 +423,24 @@ export function createTestHostFixture(defaults: TestHostFixtureOptions) {
             { timeout },
           );
         },
+
+        async getConnectionStatus() {
+          return page.evaluate(() => window.__TEST_HOST__.getConnectionStatus());
+        },
+
+        async getChainStatus() {
+          return page.evaluate(() => window.__TEST_HOST__.getChainStatus());
+        },
       };
 
       await use(testHost);
 
-      // Cleanup
       await page.evaluate(() => window.__TEST_HOST__?.dispose());
       await server.close();
     },
   };
 }
 
-// Augment Window type for Playwright evaluate calls
 declare global {
   interface Window {
     __TEST_HOST__: TestHostAPI;

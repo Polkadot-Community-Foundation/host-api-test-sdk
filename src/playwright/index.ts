@@ -1,17 +1,21 @@
 export { createTestHostFixture } from './fixture.js';
-export type { TestHost, TestHostFixtureOptions } from './fixture.js';
+export type { FixtureBehavior, TestHost, TestHostFixtureOptions } from './fixture.js';
 
-// Re-export commonly needed types and utilities so test files
-// don't need to import from two separate paths.
 export type {
   Account,
+  ChainEntry,
+  ChatActionInput,
+  ChatActionPayload,
   NetworkConfig,
   DevAccountInfo,
   DevAccountName,
+  DevicePermissionStatus,
   HexString,
-  LoginBehavior,
-  PaymentLogEntry,
+  HostDevicePermissionRequest,
+  InitialBehaviors,
+  InitialState,
   SigningLogEntry,
+  UserConfirmationLogEntry,
 } from '../types.js';
 export {
   DEFAULT_CHAIN,

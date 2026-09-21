@@ -668,3 +668,360 @@ The config type is renamed. The shape is identical (`id`, `name`, `genesisHash`,
 4. Optionally, add the extra networks your product connects to so mid-session chain switches resolve.
 
 ---
+
+# host-api-test-sdk 0.11.0
+
+## `@parity/truapi` 0.4 products connect out of the box
+
+Products that upgraded to `@parity/truapi` 0.4 (including everything built on
+recent `@parity/product-sdk`) change how the iframe channel is opened: instead
+of exchanging frames directly over window postMessage, the product posts
+`{ type: "truapi-ready" }` and expects the host to answer with
+`{ type: "truapi-init" }` carrying a transferred `MessagePort`. Against older
+test-sdk releases, that handshake went unanswered — the product waited 20
+seconds for a port that never arrived and `waitForConnection()` timed out.
+
+The test host now answers the handshake and serves all traffic over the
+transferred port. No test changes are needed:
+
+```ts
+const bobFixture = createTestHostFixture({
+  productUrl: "http://localhost:5260",
+  accounts: ["bob"],
+  networks: [PASEO_ASSET_HUB],
+});
+// waitForConnection() now resolves for truapi-0.4 products too
+```
+
+Products on the 0.3 bootstrap (`@novasamatech/host-api-wrapper`) are
+unaffected — the direct window postMessage channel is still served, and both
+kinds of product talk to the same container with the same handlers, logs, and
+permission model.
+
+## What you need to do
+
+1. Upgrade to `0.11.0`.
+2. Nothing else — both product generations connect without configuration.
+
+---
+
+# host-api-test-sdk 0.12.0
+
+Tracks upstream `@novasamatech/*@^0.9.1` ([triangle-js-sdks#239](https://github.com/paritytech/triangle-js-sdks/pull/239)) and serves products on `@parity/truapi@^0.6.0`. v0.9 is **wire-incompatible** with v0.8: RFC-0022 changes `DerivationIndex` from a bare `u32` to `Enum{Index(u32), Raw([u8; 32])}`, so your product side has to move in the same commit.
+
+Against `0.11.0` a truapi-0.6 product fails quietly: the wrong account for any index other than `0`, `signRaw` over a different payload than the one requested, and `createTransaction` dropped without a reply. `product-sdk`'s E2E suite goes from 2 failed to 54 passed on this release.
+
+## What changed on our side
+
+### Product accounts take a selector, not a number (breaking)
+
+`Index(n)` resolves exactly as the plain `n` did, so `productAccounts` keys and derived addresses are unchanged. Raw 32-byte selectors are new, keyed by hex (`"myapp.dot/0x1234…"`). The wrapper takes `number | Uint8Array` and normalises for you; hand-built requests wrap the index:
+
+```diff
+-hostApi.signRaw(enumValue("v1", { account: [dotnsId, 0], payload }));
++hostApi.signRaw(enumValue("v1", { account: [dotnsId, derivationIndexOf(0)], payload }));
+```
+
+### `accountCreateProof` returns a struct (breaking)
+
+```diff
+-const proofHex = u8aToHex(result.value);
++const proofHex = u8aToHex(result.value.proof);
+```
+
+Plus `contextualAlias`, `ringIndex`, `ringRevision`.
+
+### `accountGetAlias` rejects with `GetAliasErr` (breaking)
+
+Alias errors moved out of `RequestCredentialsErr` into their own enum (`RingNotFound` / `NotMember` / `Rejected` / `Unknown`).
+
+### `SmartContractAllowance` carries a selector (breaking)
+
+```diff
+-{ tag: "SmartContractAllowance", value: 0 }
++{ tag: "SmartContractAllowance", value: { tag: "Index", value: 0 } }
+```
+
+`handleAccountSignVrf` (RFC-0023, new upstream) is not implemented — the container answers `SignVrfErr.Unknown`.
+
+## What you need to do
+
+1. Upgrade to `0.12.0` and move your product side to `@parity/truapi@^0.6.0` or `@novasamatech/host-api-wrapper@^0.9.1` in the same commit.
+2. Through the wrapper, nothing else. Hand-built requests: wrap indices in `derivationIndexOf()` and adjust the three shapes above.
+3. If your fixtures still pass `chain:`, see 0.10.0 — it is silently ignored, so any `rpcUrl` override you set is being dropped.
+
+---
+
+# host-api-test-sdk 0.12.1
+
+One fix. Drop-in upgrade from `0.12.0`.
+
+## Fixed
+
+- **All three built-in network genesis hashes refreshed after chain resets.** `PASEO_ASSET_HUB`, `PREVIEWNET`, and `PREVIEWNET_ASSET_HUB` were all pinned to genesis values from earlier deployments of those chains, verified dead against live RPC:
+
+  | Constant | Was | Now |
+  |---|---|---|
+  | `PASEO_ASSET_HUB` | `0xbf0488…ef19f` | `0x23e730eb1c6fecae09c917439a5038cb6122d0d48980e8b9bbf0ff56f94a2ca6` |
+  | `PREVIEWNET` | `0x477dd8…12525` | `0x8c27ddf678c2ae9bef0efebfc485a9309f3d735c6d3fbb8d947afc3ace0e80f4` |
+  | `PREVIEWNET_ASSET_HUB` | `0x860d75…c7867c` | `0x4d11c803cc6921429e3876638977ad006ea1bba8cd3976a0bca2f164e7026210` |
+
+The host routes each connection request to a network by genesis hash, so a stale pin means the host does not recognise the chain your product is asking for. The symptom is the product stuck at `connection-status: "connecting"` until the test times out, with a reachable RPC endpoint and nothing obviously wrong in the logs.
+
+One thing worth calling out: before this release the pins were wrong but *consistent*. A test host and a set of descriptors both generated against the same dead chain agree with each other perfectly, so a suite can be green while connected to a chain that no longer exists. If your e2e went green across one of these resets without you touching anything, that is what happened.
+
+## What you need to do
+
+- Upgrade to `0.12.1`. If you use the built-in network configs, that is the whole change — the correct hashes come with the upgrade.
+- If you hard-coded any of the three old hashes in your own `NetworkConfig` or in test assertions, update them. Better still, read them off the exported config (`PASEO_ASSET_HUB.genesisHash`) so the next reset costs you nothing.
+- These chains reset periodically. Treat a genesis literal in your own repo as something that will go stale, not as a constant.
+
+# host-api-test-sdk 0.13.0
+
+This is the big one. The test host no longer speaks the old `@novasamatech/host-container` protocol — it **runs the TrUAPI core itself**, `truapi-server` compiled to WebAssembly in a Web Worker, exactly the core a real host runs. Everything below the public API changed; most of what you write in a test did not.
+
+**You need to move your product with it:** `@parity/truapi` `0.17`, booting through `@parity/truapi/sandbox`. There is no compatibility path — the old protocol is gone, not deprecated.
+
+## What still works unchanged
+
+- `createTestHostFixture` / `createTestHostServer` and the shape of their options — two of them changed meaning, and both have their own section below: `productAccounts` keys, and what `accounts` beyond the first one does
+- Dev accounts and their addresses — `//Alice` is still `5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY`
+- The signing log, the permission log, navigation, notifications, preimages, theme, chat state
+- Auto-signing with no prompts, which is the whole point of the package
+
+```ts
+import { test as base, expect } from "@playwright/test";
+import {
+  createTestHostFixture,
+  PASEO_ASSET_HUB,
+} from "@parity/host-api-test-sdk/playwright";
+
+const { testHost } = createTestHostFixture({
+  productUrl: "http://localhost:3000",
+  accounts: ["alice"],
+  networks: [PASEO_ASSET_HUB],
+});
+
+export const test = base.extend({ testHost });
+export { expect };
+
+test("signs without a prompt", async ({ testHost }) => {
+  await testHost.waitForConnection();
+  await testHost.productFrame().getByRole("button", { name: "Send" }).click();
+
+  const log = await testHost.getSigningLog();
+  expect(log).toHaveLength(1);
+});
+```
+
+## Signing is a round trip now
+
+The core never signs. It encrypts each signing request to its paired signer and publishes it as a statement on the People chain; a real host forwards that to your phone, and you tap approve.
+
+There is no phone here and, deliberately, no network: the People chain is a **loopback statement store inside the page**, and the host mints both halves of the SSO session at boot and answers as the peer. That is what keeps "no Docker, no network, no prompts" true while running the genuine protocol.
+
+For your tests this means one thing: a signature is asynchronous. Await the product's own promise before reading `getSigningLog()`.
+
+## Product accounts: keyed by product, not by index
+
+The core stopped asking the host which account a product's index `n` is. It asks once for the product's **hard subtree** and then derives every account from it itself, as one soft junction over the subtree public key.
+
+So the host's only say is *which keypair the subtree is*, and `productAccounts` follows:
+
+```diff
+ createTestHostFixture({
+   productUrl: "http://localhost:3000",
+   accounts: ["bob"],
+   productAccounts: {
+-    "myapp.dot/0": "charlie",
+-    "myapp.dot/2": "dave",
++    "myapp.dot": "charlie",   // moves EVERY index of myapp.dot
+   },
+ });
+```
+
+A per-index key is now an error rather than a silent no-op, and it tells you what to write instead.
+
+**Product-account addresses have moved** as a consequence — index `n` under a subtree is now its soft child at `index_bytes(n)`, not the hard junction `…/n`. Root dev accounts have not moved. If a test pins a product-account address, re-read it from the host once and update the literal.
+
+This also fixes a genuine bug in the 0.13 pre-release: the host was reporting one key and signing with another, so a product's own signature did not verify against its own address. It now signs with the same derivation the core reports — checked against schnorrkel's own test vector, and there is an E2E test that takes the address the core hands the product, signs, and verifies against it.
+
+## Chat needs `executionKind: 'Worker'`
+
+The core decides what a connection may reach from the *kind* of executable the host says it is running, and Chat is the strictest one: `chat_platform_for` denies every Chat entry point unless the kind is `Worker`. An iframe-embedded product is an `App`, which is what this host declares by default — so until now every chat call came back `Denied`.
+
+There is now an option for it, on both entry points:
+
+```ts
+// Playwright fixture
+const { testHost } = createTestHostFixture({
+  productUrl: "http://localhost:3000",
+  executionKind: "Worker", // only for tests that drive chat
+});
+
+// or directly
+const host = await createTestHostServer({
+  productUrl: "http://localhost:3000",
+  executionKind: "Worker",
+});
+```
+
+It takes `'App'` (the default), `'Widget'` or `'Worker'`, and the type is exported as `ProductExecutionKind`. Leave it alone unless you are testing chat: `App` is what an iframe-embedded product actually is, and declaring every product headless just to unlock one modality would misreport what the host is running.
+
+With it set, the whole chat surface works — `chatCreateRoom`, `chatRegisterBot`, `chatPostMessage`, the room subscription, and `injectChatAction` from the host side:
+
+```ts
+await product.evaluate(() =>
+  client.chat.createRoom({ roomId: "r1", name: "Room 1", icon: "" }),
+);
+expect(await testHost.getChatRooms()).toHaveLength(1);
+```
+
+One thing to know while you are there: a chat `icon` is validated by the core, not passed through. It must be empty, an `https` URL, or an inline `data:` image of an allowed type — anything else (a placeholder like `"icon-data"`, say) is refused with *"icon carries a scheme that cannot be rendered"*.
+
+`injectChatAction` is also asynchronous now, and takes the protocol's own action type (`ChatActionInput`, exported from the package root). `await` it — it rejects if the action could not be delivered.
+
+## `accounts` is a roster, and only the first one signs
+
+This one is a clarification and a bug fix in the same place.
+
+The SSO session carries exactly **one** identity, so the first entry in `accounts` is the account that signs; the rest are targets you can switch to later. That was already the behaviour — it just was not what the docs implied, and `getLegacyAccounts()` returning `[]` no matter what you configured made it look like the roster was ignored entirely. It is not ignored, but nothing beyond the first entry is active until you switch to it, and a legacy-account request naming any *other* account is refused by the core.
+
+The bug: `switchAccount(name)` used to synthesise `//Name` from the name you passed, ignoring the roster. So a custom account could never actually be switched to —
+
+```ts
+createTestHostFixture({
+  productUrl: "http://localhost:3000",
+  accounts: ["alice", { name: "Derived", uri: "//Alice//custom" }],
+});
+
+// Before: signed as //Derived, silently — the configured URI was ignored.
+// Now: signs as //Alice//custom, the URI you configured.
+await testHost.switchAccount("Derived");
+```
+
+Names are matched against the roster case-insensitively. A dev name the roster does not carry still falls back to the bare derivation, so `switchAccount("charlie")` gives you `//Charlie` whether or not Charlie was listed at boot.
+
+## Controls that are gone
+
+The host used to simulate several things the core now owns, or that the new stack has no equivalent for. Grep your tests for these; each one is a compile error or a `TypeError`, not a silent change in behaviour:
+
+- **Statement store**: `getSubmittedStatements`, `injectStatement`, `clearStatements`
+- **Login**: `setLoginBehavior`, `getIsAuthenticated`, `simulateDisconnect`, `simulateReconnect`
+- **Payments**: `setPaymentBalance`, `getPaymentLog`, `clearPaymentLog`, `setPaymentTopUpBehavior`, `simulatePaymentStatus`
+- **`setEnforcePermissions`** — this one was already doing nothing. Signing is not gated by the host (real hosts do not gate it either), and `ChainSubmit` is enforced by the core at `transaction_broadcast`, after signing. A method that silently does nothing is worse than an absent one, so it is absent.
+
+Removed types: `LoginBehavior`, `PaymentLogEntry`, `PaymentTopUpBehavior`, `StatementSubmissionLogEntry`.
+
+## Smaller things
+
+- **`getChainStatus()`** joins `getConnectionStatus()`: the first is the *host's* session, the second is the *product's* connection. Signing rides on the session, so if a switch leaves it `'disconnected'`, no signature is coming.
+- **`NetworkConfig.chain`** declares a network's protocol role (`'Relay' | 'AssetHub' | 'People' | 'Bulletin'`) for `supportedChains()`. Omit it and the network is simply left out of that report instead of being labelled by guesswork — it is still routable by genesis hash.
+- **`accounts[].uri` is hard junctions only.** Keys are derived in the page with `@scure/sr25519`; there is no keyring any more. `'//Alice//custom'` is fine; a mnemonic or hex seed now throws.
+- **`featureSupported` now agrees with `supportedChains()` about the People chain.** The host always advertises its in-page People loopback, but the feature probe only ever matched the configured `networks` — which never contain the People genesis, because that chain is served in the page. Asking whether the one chain every signature travels over was supported got you `false`.
+- **Three bugs in the loopback store** that between them blocked every signature are fixed: the `statement_submit` reply shape, the `newStatements` subscription envelope, and the topic-filter key spelling (which had been quietly turning every filter into a firehose). Also the AutoSigning grant, which was refused as an "invalid subtree secret" because schnorrkel has two 64-byte secret encodings and this host was handing over the wrong one.
+- **`clearChatState` is now `clearChat`.** Same behaviour, shorter name, in line with the new `seedChatRoom` / `seedChatBot` pair below.
+
+## Overriding host conditions
+
+Beyond theme, a product can now be exercised under a much wider set of conditions than "what the host does by default" — either live from a test, or pre-configured before the product's first frame.
+
+Two families, named consistently:
+
+- **Ambient data** the host reports — device-permission status, locale, feature support, the supported chain set, product storage, plus seeding chat rooms and bots. `get<Thing>` reads it, `set<Thing>` / `seed<Thing>` writes it, `clear<Thing>` resets it: `setDevicePermissionStatus` / `getDevicePermissionStatuses`, `seedChatRoom`, `seedChatBot`, `getLocale` / `setLocale`, `setFeatureSupport` / `getFeatureSupport`, `setSupportedChains` / `getSupportedChains`, `seedProductStorage` / `getProductStorage` / `clearProductStorage`. The per-key ones take `undefined` to put the host's own answer back.
+- **Decisions** the host makes on the product's behalf — confirmations, navigation, notifications. `set<Thing>Behavior(b)` takes `'approve-all'` (default), `'reject-all'`, or, in-page only, a function of the request — a notification's carries `{ text, deeplink, scheduledAt }`, so a test can refuse only the scheduled ones. `get<Thing>Log` / `clear<Thing>Log` inspect what was asked and how it was answered: `setUserConfirmationBehavior`, `getUserConfirmationLog` / `clearUserConfirmationLog`, `setNavigationBehavior`, `setNotificationBehavior`.
+
+Both families can be set up front, via `initialState` and `behaviors` on `createTestHostFixture` / `createTestHostServer`, so the product never sees the default:
+
+```ts
+const { testHost } = createTestHostFixture({
+  productUrl: "http://localhost:3000",
+  initialState: {
+    locale: "pt-BR",
+    theme: "dark",
+    devicePermissionStatuses: { Camera: "Denied" },
+    features: { Chain: false },
+    supportedChains: [{ identifier: "AssetHub", genesisHash: "0x23e7..." }],
+    grantedPermissions: ["ChainSubmit"],
+  },
+  behaviors: {
+    userConfirmation: "reject-all",
+  },
+});
+```
+
+Two things worth knowing before you reach for these: `seedProductStorage` only replays a key `getProductStorage()` has already reported — the core namespaces storage per product, so a key the product has never written can't be hand-constructed, in `initialState.productStorage` as much as in the live call. And the function form of a behavior only works in-page, via `window.__TEST_HOST__` — the Playwright fixture's setters and the `behaviors` boot option take `'approve-all' | 'reject-all'` only.
+
+See the README's [Overriding host conditions](https://github.com/paritytech/host-api-test-sdk#overriding-host-conditions) section for the full member table.
+
+## If you maintain a host-playground
+
+`../host-playground` still pins `0.12.1` and the old bootstrap. It needs its own pass against 0.13.0: the truapi 0.17 sandbox bootstrap, the `productAccounts` key change, and any assertion pinning a product-account address. Then 0.13.1: `productId`, if it signs under anything but `test-product.dot`.
+
+
+---
+
+# host-api-test-sdk 0.13.1
+
+Three things 0.13.0 shipped dead. If you tried `getUserId`, `preimage.submit`, or signing under your own product name and got a flat refusal with nothing in any log, this is why.
+
+## `getUserId()` works
+
+`account.getUserId()` failed for every product, always, with `Unknown: No primary username for this session`.
+
+The host minted its SSO session leaving both username fields empty, on the reasonable-looking assumption that the core fills them in. It does — but only by reading the dotNS contracts on Asset Hub, and it gives up the moment the host declares it has no Asset Hub, which this host did unconditionally. So the session had no username and never would.
+
+Sessions now carry one. It defaults to `"<name>.01"` for the active account — `alice.01`, `bob.01` — which is the shape of a real attested lite username, and it follows `switchAccount`. Override it when a test asserts on what gets displayed:
+
+```ts
+createTestHostFixture({
+  productUrl: "http://localhost:3000",
+  accounts: [{ name: "Alice", uri: "//Alice", username: "zaphod.07" }],
+});
+```
+
+## `productId` — sign as your own product
+
+This one was the quiet killer. The core refuses any call that acts *as* a product account when the `dotNsIdentifier` is not the id the host declared the product under: `signRaw`, `signPayload` and `createTransaction` answer `PermissionDenied`, `statementStore.createProofAuthorized` answers `UnknownAccount`. The host hard-coded that id to `test-product.dot` and offered no way to change it.
+
+So if your product signed as `myapp.dot`, every signature was refused — and `PermissionDenied` reads like a permissions problem, which sent people off pre-granting `ChainSubmit` and requesting `AutoSigning`, neither of which is the gate. Nothing appeared in `getSigningLog()`, because the core never got as far as asking the host to sign.
+
+```ts
+createTestHostFixture({
+  productUrl: "http://localhost:3000",
+  productId: "myapp.dot",
+});
+```
+
+`productId` is also what the core namespaces product storage and permissions under. It is *not* what `productAccounts` is keyed by — that is the `dotNsIdentifier` the product asks to sign with, which the gate normally forces to the same value.
+
+One escape hatch worth knowing about: `'localhost'` and `'localhost:<port>'` are development wildcards. The core admits them as callers for *any* `dotNsIdentifier`, so `productId: 'localhost:3000'` makes everything pass — handy against a dev server, but your suite is then not exercising the check at all.
+
+## `chain: 'Bulletin'` actually reaches the core
+
+`preimage.submit()` could not work. The core asked the host to connect to the all-zero genesis and got back `bulletin chain unavailable: … no chain configured for genesis 0x0000…`, no matter what you configured.
+
+The reason is worth knowing, because it is not what `supportedChains()` suggests. The core reaches two chains on its own account — Bulletin for preimage submission, Asset Hub for dotNS — and it picks them by the genesis hashes the host handed it at boot, not by anything the chain-set report says. The host was hard-coding both to all-zero, which the core reads as "this host deliberately has no such chain".
+
+They now come from whichever configured network declares that role:
+
+```ts
+networks: [
+  PASEO_ASSET_HUB,
+  {
+    id: "paseo-bulletin",
+    name: "Paseo Bulletin",
+    genesisHash: "0x8cfe6717dc4becfda2e13c488a1e2061ff2dfee96e7d031157f72d36716c0a22",
+    rpcUrl: "wss://paseo-bulletin-next-rpc.polkadot.io",
+    tokenSymbol: "PAS",
+    tokenDecimals: 10,
+    chain: "Bulletin",
+  },
+],
+```
+
+One consequence to be aware of: `chain: 'AssetHub'` now has an effect too. The core reads product manifests and `trustedProducts` grants from dotNS there, so a cross-product grant that used to be refused instantly now costs a real round trip to that network's `rpcUrl`. Signing is untouched — still the in-page People loopback, still no network.
+
+## Upgrading
+
+Nothing to change. Set `productId` if your product signs under its own dotNS name, and add a `chain: 'Bulletin'` network if you test preimage submission.

@@ -1,6 +1,57 @@
-import type { HexString } from '@novasamatech/host-api';
+import type {
+  ChainIdentifier,
+  ChatActionPayload,
+  HostChatActionSubscribeItem,
+  HostDevicePermissionRequest,
+} from '@parity/truapi';
+// Must stay type-only and erased at emit: `@parity/truapi-host` is a
+// devDependency, so a published declaration naming it would not resolve.
+import type {
+  DevicePermissionStatus as CoreDevicePermissionStatus,
+  HostChainEntry,
+  ProductExecutionKind as CoreProductExecutionKind,
+} from '@parity/truapi-host';
 
-export type { HexString } from '@novasamatech/host-api';
+/** A `0x`-prefixed hex string. */
+export type HexString = `0x${string}`;
+
+/** A network's protocol role, as `features.supportedChains()` reports it. */
+export type { ChainIdentifier };
+
+/** Which device capability a permission request or status names, e.g. `'Camera'`. */
+export type { HostDevicePermissionRequest };
+
+type Equal<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type Expect<T extends true> = T;
+
+/**
+ * Trusted kind of executable the host declares the product to be. `Worker` is
+ * the only kind the core lets serve Chat — it denies every Chat entry point for
+ * `App` and `Widget`.
+ */
+export type ProductExecutionKind = 'App' | 'Widget' | 'Worker';
+
+/** Compile-time guard: this mirror must equal the core's enum. */
+type _ProductExecutionKindMirrorsCore = Expect<
+  Equal<ProductExecutionKind, CoreProductExecutionKind>
+>;
+
+/** One chain `features.supportedChains()` advertises. */
+export interface ChainEntry {
+  identifier: ChainIdentifier;
+  genesisHash: HexString;
+}
+
+/** Compile-time guard: this mirror must equal the core's chain-set entry. */
+type _ChainEntryMirrorsCore = Expect<Equal<ChainEntry, HostChainEntry>>;
+
+/** Current OS status of a device permission, as `permissionStatus.devicePermissionStatus` reports it. */
+export type DevicePermissionStatus = 'Granted' | 'Denied' | 'NotDetermined' | 'NotApplicable';
+
+/** Compile-time guard: this mirror must equal the core's device-permission status. */
+type _DevicePermissionStatusMirrorsCore = Expect<
+  Equal<DevicePermissionStatus, CoreDevicePermissionStatus>
+>;
 
 export interface NetworkConfig {
   id: string;
@@ -9,23 +60,36 @@ export interface NetworkConfig {
   rpcUrl: string;
   tokenSymbol: string;
   tokenDecimals: number;
+  /** Protocol role, if known. A network that omits it is left out of `supportedChains()`. */
+  chain?: ChainIdentifier;
 }
+
+/**
+ * One inbound chat action, as `injectChatAction` delivers it to the product.
+ * Aliasing the protocol type puts `@parity/truapi` in the published types, so
+ * it must stay a real `dependency`.
+ */
+export type ChatActionInput = HostChatActionSubscribeItem;
+
+export type { ChatActionPayload };
 
 export type DevAccountName = 'alice' | 'bob' | 'charlie' | 'dave' | 'eve' | 'ferdie';
 
 export interface DevAccountInfo {
   name: string;
   /**
-   * Substrate URI — passed to `@polkadot/keyring.addFromUri()`.
-   *
-   * Examples:
-   *  - `'//Alice'` — dev account
-   *  - `'//Alice//myapp/0'` — derivation from dev seed
-   *  - `'word1 word2 ... word12'` — mnemonic
-   *  - `'word1 word2 ... word12//hard/soft'` — mnemonic + derivation
-   *  - `'0xabcdef...'` — hex seed
+   * Hard junctions under the dev seed (`'//Alice//myapp'`) — NOT a polkadot-js
+   * SURI. The string is split on `//` and each segment is one hard-junction
+   * label verbatim; a `/` is part of the label, and a mnemonic or hex seed is
+   * read as a label too (a short one silently derives an unintended account).
    */
   uri: string;
+  /**
+   * Primary username `account.getUserId()` reports while this account is the
+   * active identity (default: `"<name>.01"`, the shape of an attested lite
+   * username). This host has no Asset Hub to resolve a real one from.
+   */
+  username?: string;
 }
 
 export interface TestHostServer {
@@ -41,36 +105,38 @@ export type Account = DevAccountName | DevAccountInfo;
 export interface CreateTestHostOptions {
   /** URL of the product to embed (e.g. http://localhost:3001) */
   productUrl: string;
-  /** Accounts to provide (used for getLegacyAccounts and signing) */
-  accounts?: Account[];
   /**
-   * Networks the host can route, matched by genesis hash.
+   * dotNS identifier the product runs as (default `'test-product.dot'`). The
+   * core refuses every product-account signing call whose `dotNsIdentifier`
+   * names a different product, so this must match what the product asks to
+   * sign with.
    */
+  productId?: string;
+  /**
+   * The account roster (default: `['alice']`). The FIRST entry is the active
+   * identity — the SSO session is minted for it and it is the only account that
+   * signs; the rest are targets `switchAccount` resolves case-insensitively.
+   */
+  accounts?: Account[];
+  /** Networks the host can route, matched by genesis hash. */
   networks?: NetworkConfig[];
   /** Port to listen on (default: 0 = random available port) */
   port?: number;
   /**
-   * Map product account requests to specific accounts.
-   *
-   * Keys are `"dotnsId/derivationIndex"` (e.g. `"myapp.dot/0"`).
-   * Values are dev account names or custom `{ name, uri }` objects.
-   *
-   * When a product calls `getProductAccount(dotnsId, index)`:
-   *   - If `productAccounts` has a matching key → return that account
-   *   - Otherwise → derive as production: `//Bob//dotnsId/index`
-   *
-   * This lets you map product accounts to funded dev accounts while
-   * keeping different derivation indices distinct:
-   *
-   * ```ts
-   * productAccounts: {
-   *   'myapp.dot/0': 'bob',      // main account → //Bob (funded)
-   *   'myapp.dot/2': 'charlie',  // secondary → //Charlie (funded)
-   *   'myapp.dot/5': { name: 'Custom', uri: '//My//Custom' },
-   * }
-   * ```
+   * Trusted executable kind the host declares for the product (default `'App'`).
+   * Set `'Worker'` to exercise Chat, which the core serves for no other kind.
+   */
+  executionKind?: ProductExecutionKind;
+  /**
+   * Map a product's account SUBTREE to an account, keyed by bare product id
+   * (`"myapp.dot"`). One entry moves ALL of that product's accounts, since the
+   * core derives each index from the subtree. Per-index keys throw.
    */
   productAccounts?: Record<string, Account>;
+  /** Host state applied before the product loads. */
+  initialState?: InitialState;
+  /** Decision policies applied before the product loads. */
+  behaviors?: InitialBehaviors;
 }
 
 export interface SigningLogEntry {
@@ -96,7 +162,7 @@ export interface NotificationLogEntry {
   id: number;
   text: string;
   deeplink: string | undefined;
-  /** Upstream 0.7.9: future delivery time in epoch-ms, or undefined for immediate. */
+  /** Future delivery time in epoch-ms, or undefined for immediate. */
   scheduledAt: bigint | undefined;
   /** Set true once the product calls pushNotificationCancel with this id. */
   cancelled: boolean;
@@ -133,34 +199,7 @@ export interface PreimageEntry {
   timestamp: number;
 }
 
-export interface StatementSubmissionLogEntry {
-  /** The signed statement as submitted, unmodified. */
-  statement: unknown;
-  timestamp: number;
-}
-
-export interface PaymentLogEntry {
-  type: 'top-up' | 'request';
-  amount: bigint;
-  source?: unknown;
-  destination?: unknown;
-  paymentId?: string;
-  /**
-   * Optional purse selector (RFC-0017). For `'top-up'` this is the `into` purse
-   * the funds were added to; for `'request'` it's the `from` purse the funds
-   * came out of. Undefined means the product targeted the main purse.
-   */
-  purse?: number;
-  timestamp: number;
-}
-
-/**
- * Host theme (host_theme_subscribe payload, upstream 0.8).
- *
- * `name` selects the active theme — `Default` for the host's built-in,
- * `Custom` for a named host-specific theme. `variant` is the light/dark
- * sub-mode (note the capitalization is `'Light' | 'Dark'`, upstream-aligned).
- */
+/** Host theme, as the `host_theme_subscribe` payload carries it. */
 export type Theme = {
   name: { tag: 'Default'; value: undefined } | { tag: 'Custom'; value: string };
   variant: 'Light' | 'Dark';
@@ -170,34 +209,68 @@ export type Theme = {
 export type ThemeInput = 'light' | 'dark' | Theme;
 
 /**
- * Controls how the test host responds to remote permission requests.
- * - `'approve-all'` — auto-approve every request (default)
- * - `'reject-all'` — auto-reject every request
- * - `(tag: string, value: unknown) => boolean` — custom per-request decision
+ * How the host answers one kind of request. `fn` receives the request and
+ * approves or refuses it, so a test can be selective without a matcher language.
  */
-export type PermissionBehavior = 'approve-all' | 'reject-all' | ((tag: string, value: unknown) => boolean);
+export type Behavior<Req> = 'approve-all' | 'reject-all' | ((request: Req) => boolean);
+
+/** The one reading of a `Behavior`, so the named modes cannot drift between handlers. */
+export function decideBehavior<Req>(behavior: Behavior<Req>, request: Req): boolean {
+  if (behavior === 'approve-all') return true;
+  if (behavior === 'reject-all') return false;
+  return behavior(request);
+}
+
+/** How the test host answers remote permission requests; `'approve-all'` is the default. */
+export type PermissionBehavior = Behavior<{ tag: string; value: unknown }>;
+
+/** One `confirmUserAction` review the host was asked to answer. */
+export interface UserConfirmationLogEntry {
+  /** The review's variant tag, e.g. `SignRaw`. */
+  tag: string;
+  approved: boolean;
+  timestamp: number;
+}
+
+/** How the host answers `confirmUserAction`; `'approve-all'` is the default. */
+export type UserConfirmationBehavior = Behavior<{ tag: string; value: unknown }>;
+
+/** How the host answers `navigateTo`; `'approve-all'` is the default. */
+export type NavigationBehavior = Behavior<{ url: string }>;
+
+/** How the host answers `pushNotification`; `'approve-all'` is the default. */
+export type NotificationBehavior = Behavior<{
+  text: string;
+  deeplink: string | undefined;
+  /** Future delivery time in epoch-ms, or undefined for immediate. */
+  scheduledAt: bigint | undefined;
+}>;
+
+/** Host state applied before the product's first frame. */
+export interface InitialState {
+  theme?: ThemeInput;
+  locale?: string;
+  /** Feature tag → forced `featureSupported` answer. */
+  features?: Record<string, boolean>;
+  /** Product-storage entries, stored as UTF-8. */
+  productStorage?: Record<string, string>;
+  /** Device-permission type → reported status. */
+  devicePermissionStatuses?: Record<string, DevicePermissionStatus>;
+  /** Replaces the chain set derived from `networks`. */
+  supportedChains?: ChainEntry[];
+  grantedPermissions?: string[];
+}
 
 /**
- * Controls how the test host responds to login requests (RFC-0009).
- * - `'success'` — auto-approve login (default)
- * - `'reject'` — auto-reject login
- * - `(reason?: string) => boolean` — custom per-request decision
+ * Decision policies applied before the product's first frame. A function
+ * cannot cross into the page config, so only the two named modes are accepted.
  */
-export type LoginBehavior = 'success' | 'reject' | ((reason: string | undefined) => boolean);
-
-/**
- * Controls how the test host responds to `paymentTopUp` requests (RFC-0006 / RFC-0021).
- * - `'ok'` — credit the full amount and return success (default)
- * - `{ type: 'partial'; credited }` — credit only `credited` and reject with
- *   `PaymentTopUpErr.PartialPayment({ credited })`. Mirrors real-host behavior
- *   when only some coins in a `Coins` top-up could be claimed.
- * - `{ type: 'reject'; reason }` — credit nothing and reject with the chosen
- *   `PaymentTopUpErr` variant.
- */
-export type PaymentTopUpBehavior =
-  | 'ok'
-  | { type: 'partial'; credited: bigint }
-  | { type: 'reject'; reason: 'InvalidSource' | 'InsufficientFunds' };
+export interface InitialBehaviors {
+  permission?: 'approve-all' | 'reject-all';
+  userConfirmation?: 'approve-all' | 'reject-all';
+  navigation?: 'approve-all' | 'reject-all';
+  notification?: 'approve-all' | 'reject-all';
+}
 
 /** Shape of window.__TEST_HOST__ — shared between browser bundle and Playwright fixture. */
 export interface TestHostAPI {
@@ -205,7 +278,17 @@ export interface TestHostAPI {
   setAccounts(names: string[]): Promise<void>;
   getSigningLog(): SigningLogEntry[];
   clearSigningLog(): void;
+  /**
+   * The PRODUCT connection — `'connected'` once a frame has arrived from it,
+   * back to `'disconnected'` on an account switch. The gate to wait on before
+   * driving a product.
+   */
   getConnectionStatus(): string;
+  /**
+   * This HOST's session: `'connecting' | 'connected' | 'disconnected'`. Named
+   * for the chain because the in-page loopback People store that carries
+   * signing is up exactly when the session is.
+   */
   getChainStatus(): string;
   /** Set how the host responds to remote permission requests. */
   setPermissionBehavior(behavior: PermissionBehavior): void;
@@ -215,17 +298,20 @@ export interface TestHostAPI {
   revokePermission(tag: string): void;
   /** List currently granted permissions. */
   getGrantedPermissions(): string[];
-  /**
-   * Enable or disable permission enforcement on signing.
-   * When enabled (default), signing requires ChainSubmit to have been
-   * granted — matching real host behavior. Disable for legacy tests that
-   * don't exercise the permission flow.
-   */
-  setEnforcePermissions(enforce: boolean): void;
   /** Get the log of all permission requests and their outcomes. */
   getPermissionLog(): PermissionLogEntry[];
   /** Clear the permission log. */
   clearPermissionLog(): void;
+  /**
+   * Force the OS status `permissionStatus.devicePermissionStatus` reports for
+   * one device permission; `undefined` restores the default status.
+   */
+  setDevicePermissionStatus(
+    type: HostDevicePermissionRequest,
+    status: DevicePermissionStatus | undefined,
+  ): void;
+  /** The forced device-permission statuses currently in effect. */
+  getDevicePermissionStatuses(): Record<string, DevicePermissionStatus>;
   /** Get the log of navigation attempts (hostApi.navigateTo) from the product. */
   getNavigationLog(): NavigationLogEntry[];
   /** Clear the navigation log. */
@@ -240,75 +326,59 @@ export interface TestHostAPI {
   getChatBots(): ChatBot[];
   /** Get the log of messages the product has posted to chat rooms. */
   getChatMessageLog(): ChatMessageLogEntry[];
-  /** Clear chat state: rooms, bots, messages, and subscribers. */
-  clearChatState(): void;
+  /** Clear rooms, bots and the message log. Live streams stay open and are pushed the empty list. */
+  clearChat(): void;
+  /** Add a chat room without the product creating it; live subscribers are notified. */
+  seedChatRoom(room: ChatRoom): void;
+  /** Add a chat bot without the product registering it. */
+  seedChatBot(bot: ChatBot): void;
   /**
-   * Inject an incoming chat action (e.g. peer message) into the product.
-   * Any subscribers registered via `chatActionSubscribe` will receive it.
+   * Inject an incoming chat action into the product. Buffered until the product
+   * subscribes; rejects if the payload or the connection cannot carry it.
    */
-  injectChatAction(action: { roomId: string; peer: string; payload: unknown }): void;
+  injectChatAction(action: ChatActionInput): Promise<void>;
   /** List all preimages known to the test host (submitted by product + seeded by test). */
   getPreimages(): PreimageEntry[];
-  /**
-   * Seed the test host with a preimage value. The key is derived as
-   * blake2b-256 of the value and returned. Any active `preimageLookup`
-   * subscriptions for that key will be notified.
-   */
+  /** Seed a preimage; returns its blake2b-256 key and notifies `preimageLookup` subscribers. */
   seedPreimage(value: Uint8Array): HexString;
   /** Clear all preimages. */
   clearPreimages(): void;
-  /** Get the log of statements submitted by the product via `hostApi.statementStoreSubmit`. */
-  getSubmittedStatements(): StatementSubmissionLogEntry[];
-  /**
-   * Inject a statement into the statement store so it is delivered to
-   * active subscribers whose topic filter matches.
-   */
-  injectStatement(statement: unknown): void;
-  /** Clear the submitted-statements log and any seeded statements. */
-  clearStatements(): void;
-
-  /**
-   * Get the current theme as the upstream struct
-   * (`{ name: { tag, value }, variant }`). Use `theme.variant` for the
-   * light/dark sub-mode (note the capitalization: `'Light' | 'Dark'`).
-   */
+  /** Get the current theme. */
   getTheme(): Theme;
-  /**
-   * Set the theme and notify subscribers.
-   *
-   * Accepts either a string shorthand (`'light' | 'dark'` — mapped to the
-   * host's `Default` theme with the matching variant) or the full
-   * `{ name, variant }` struct (e.g. to test product branches that read
-   * `theme.name`).
-   */
+  /** Set the theme and notify subscribers. */
   setTheme(theme: ThemeInput): void;
-
-  /** Set how the host responds to login requests (RFC-0009). */
-  setLoginBehavior(behavior: LoginBehavior): void;
-  /** Whether the product is currently authenticated. */
-  getIsAuthenticated(): boolean;
-  /** Simulate user disconnect (unauthenticated state). */
-  simulateDisconnect(): void;
-  /** Simulate user reconnect (authenticated state). */
-  simulateReconnect(): void;
-
-  /** Set the mock payment balance (in smallest unit). */
-  setPaymentBalance(amount: bigint): void;
-  /** Get the log of payment operations (top-ups, requests). */
-  getPaymentLog(): PaymentLogEntry[];
-  /** Clear the payment log. */
-  clearPaymentLog(): void;
+  /** The BCP 47 tag the host reports to products, e.g. `en`, `pt-BR`. */
+  getLocale(): string;
+  /** Replace the reported locale and push it to live subscribers. */
+  setLocale(languageTag: string): void;
+  /** Set how the host answers `confirmUserAction`. */
+  setUserConfirmationBehavior(behavior: UserConfirmationBehavior): void;
+  /** Every review the core asked the host to confirm. */
+  getUserConfirmationLog(): UserConfirmationLogEntry[];
+  /** Drop the confirmation log. */
+  clearUserConfirmationLog(): void;
+  /** Set how the host answers `navigateTo`. */
+  setNavigationBehavior(behavior: NavigationBehavior): void;
+  /** Set how the host answers `pushNotification`. */
+  setNotificationBehavior(behavior: NotificationBehavior): void;
+  /** Force `featureSupported` for one feature tag; `undefined` restores the derived answer. */
+  setFeatureSupport(feature: string, supported: boolean | undefined): void;
+  /** The forced answers currently in effect. */
+  getFeatureSupport(): Record<string, boolean>;
+  /** Replace the advertised chain set; `undefined` restores the derived one. */
+  setSupportedChains(chains: ChainEntry[] | undefined): void;
+  /** The chain set in effect — the override if one is set, the derived one otherwise. */
+  getSupportedChains(): ChainEntry[];
   /**
-   * Set how the test host responds to `paymentTopUp`. The default is `'ok'`
-   * (credit full amount, return success). Use `{ type: 'partial', credited }`
-   * to drive products through the RFC-0021 `PartialPayment` error path —
-   * the balance is bumped by `credited` and the call rejects with
-   * `PaymentTopUpErr.PartialPayment({ credited })`. The `paymentLog` entry
-   * always records the attempted `amount` and `source`, regardless of outcome.
+   * Pre-populate one product-storage entry; the value is stored as UTF-8. The
+   * core namespaces keys per product, so `key` must be one `getProductStorage()`
+   * reported — a product-level key it never wrote is not resolvable here.
    */
-  setPaymentTopUpBehavior(behavior: PaymentTopUpBehavior): void;
-  /** Manually set a payment's status and notify subscribers. */
-  simulatePaymentStatus(paymentId: string, status: { tag: string; value?: string }): void;
+  seedProductStorage(key: string, value: string): void;
+  /** Every product-storage entry, decoded as UTF-8. */
+  getProductStorage(): Record<string, string>;
+  /** Drop every product-storage entry. */
+  clearProductStorage(): void;
 
   dispose(): void;
 }
