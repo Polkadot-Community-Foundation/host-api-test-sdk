@@ -7,19 +7,16 @@ import type { AuthState, DevicePermissionStatus, HostChainEntry } from '@parity/
 import type {
   NavigationBehavior,
   NotificationBehavior,
+  OperationEntry,
   PermissionBehavior,
+  PermissionLogEntry,
+  ResourceAllocationBehavior,
+  ResourceAllocationLogEntry,
   UserConfirmationBehavior,
   UserConfirmationLogEntry,
 } from '../../types.js';
 
 export type { PermissionBehavior };
-
-export interface PermissionLogEntry {
-  tag: string;
-  value: unknown;
-  approved: boolean;
-  timestamp: number;
-}
 
 export interface NavigationLogEntry {
   url: string;
@@ -115,6 +112,28 @@ export interface HostState {
 
   /** What `productStorage` serves; seedable so a product can resume from prior state. */
   productStorage: Map<string, Uint8Array>;
+  /**
+   * Listeners on one product-storage key, keyed exactly as the core namespaced
+   * it — the same spelling `productStorage` uses, since the core namespaces
+   * before calling either.
+   */
+  productStorageSubscribers: Map<string, Set<(value: Uint8Array | undefined) => void>>;
+
+  /**
+   * Which resources `resourceAllocation.request` allocates; `'approve-all'` by
+   * default. Withholding `AutoSigning` keeps signing observable, because the
+   * core signs in-process once it holds the product's subtree secret.
+   */
+  resourceAllocationBehavior: ResourceAllocationBehavior;
+  /** Every resource a product asked for, and what the host answered. */
+  resourceAllocationLog: ResourceAllocationLogEntry[];
+
+  /** Pending operations still open, by id. `endOperation` removes an entry. */
+  openOperations: Map<number, OperationEntry>;
+  /** Every operation opened, in order, sharing its entry object with `openOperations`. */
+  operationLog: OperationEntry[];
+  /** Next id `beginOperation` hands out. Ids are never reused within a run. */
+  nextOperationId: number;
 
   /** One flat namespace: chat state is not partitioned per product. */
   chatRooms: Map<string, ChatRoom>;
@@ -155,6 +174,14 @@ export function createHostState(): HostState {
     supportedChainsOverride: undefined,
 
     productStorage: new Map(),
+    productStorageSubscribers: new Map(),
+
+    resourceAllocationBehavior: 'approve-all',
+    resourceAllocationLog: [],
+
+    openOperations: new Map(),
+    operationLog: [],
+    nextOperationId: 1,
 
     chatRooms: new Map(),
     chatBots: new Map(),

@@ -13,6 +13,7 @@ import {
   StatementData,
 } from './messages.js';
 import { createSsoResponder } from './responder.js';
+import type { ResourcePolicy } from './responder.js';
 import { decodeStatement, encodeStatement, signStatement } from './statement.js';
 
 const topic = (fill: number) => new Uint8Array(32).fill(fill);
@@ -25,7 +26,11 @@ const ACCOUNT = { dotNsIdentifier: PRODUCT, derivationIndex: INDEX_0 };
 
 type ResolveAccountFn = (dotNsIdentifier: string, derivationIndex: unknown) => ReturnType<typeof deriveDev>;
 
-function harness(failWith?: string, overrideResolve?: ResolveAccountFn) {
+function harness(
+  failWith?: string,
+  overrideResolve?: ResolveAccountFn,
+  resourcePolicy?: ResourcePolicy,
+) {
   const alice = deriveDev('Alice');
   const hostEncSecret = x25519.utils.randomSecretKey();
   const peerEncSecret = x25519.utils.randomSecretKey();
@@ -57,6 +62,7 @@ function harness(failWith?: string, overrideResolve?: ResolveAccountFn) {
     store,
     session,
     resolveAccount: overrideResolve ?? resolveAccount,
+    resourcePolicy,
   });
   const key = sessionAeadKey(hostEncSecret, session.peerEncPubkey);
   return { alice, store, session, responder, key, resolveAccount };
@@ -505,6 +511,38 @@ describe('sso responder', () => {
     expect(h.responder.getSigningLog()).toEqual([]);
   });
 
+  // truapi 0.21 appended `Cancel` (index 24): the pairing host withdrawing a
+  // request it no longer waits on. Before the variant was decoded it reached
+  // the console as an undecodable message on every withdrawn call.
+  it('acknowledges a Cancel without replying, and keeps answering after it', () => {
+    const h = harness();
+    const frames = listen(h);
+    const reported = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      submitRequest(h, 'req-sign', [buildSignRawMessage('m-sign')]);
+      submitRequest(h, 'req-cancel', [envelope('m-cancel', 'Cancel', { messageId: 'm-sign' })]);
+      submitRequest(h, 'req-next', [buildSignRawMessage('m-next')]);
+
+      expect(reported).not.toHaveBeenCalled();
+      expect(frames.filter((f) => f.data.tag === 'response').map((f) => f.data.value)).toEqual([
+        { requestId: 'req-sign', responseCode: 0 },
+        { requestId: 'req-cancel', responseCode: 0 },
+        { requestId: 'req-next', responseCode: 0 },
+      ]);
+      const replies = repliesIn(frames).map((reply) => [
+        reply.data.value.tag,
+        (reply.data.value.value as { respondingTo: string }).respondingTo,
+      ]);
+      expect(replies).toEqual([
+        ['SignResponse', 'm-sign'],
+        ['SignResponse', 'm-next'],
+      ]);
+    } finally {
+      reported.mockRestore();
+    }
+  });
+
   it('stops answering after dispose', () => {
     const h = harness();
     const frames = listen(h);
@@ -797,5 +835,85 @@ describe('sso responder', () => {
         resolveAccount: h.resolveAccount,
       }),
     ).toThrow(/identitySecret/);
+  });
+});
+
+describe('sso responder resource policy', () => {
+  /** Records what the policy was asked, and answers from a fixed verdict map. */
+  function policy(verdicts: Record<string, boolean>) {
+    const recorded: Array<{ resource: string; granted: boolean }> = [];
+    const spec: ResourcePolicy = {
+      allows: (resource) => verdicts[resource.tag] ?? true,
+      record: (entry) => recorded.push({ resource: entry.resource, granted: entry.granted }),
+    };
+    return { spec, recorded };
+  }
+
+  const request = (h: Harness, resources: Array<{ tag: string; value: undefined }>) =>
+    submitRequest(h, 'req-alloc', [
+      envelope('m-alloc', 'ResourceAllocationRequest', {
+        callingProductId: PRODUCT,
+        resources: resources as never,
+        onExisting: { tag: 'ignore', value: undefined },
+      }),
+    ]);
+
+  const outcomeTags = (frames: ReturnType<typeof listen>): string[] => {
+    const [reply] = replyValues(frames);
+    const payload = (
+      reply.value as { payload: { value: Array<{ tag: string }> } }
+    ).payload;
+    return payload.value.map((outcome) => outcome.tag);
+  };
+
+  it('allocates everything when no policy is supplied', () => {
+    const h = harness();
+    const frames = listen(h);
+    request(h, [{ tag: 'AutoSigning', value: undefined }]);
+
+    expect(outcomeTags(frames)).toEqual(['allocated']);
+  });
+
+  // The whole point: a product granted AutoSigning is signed for inside the
+  // core, so withholding it is the only way signing stays observable.
+  it('rejects a resource the policy withholds, and allocates the rest', () => {
+    const { spec, recorded } = policy({ AutoSigning: false });
+    const h = harness(undefined, undefined, spec);
+    const frames = listen(h);
+
+    request(h, [
+      { tag: 'AutoSigning', value: undefined },
+      { tag: 'StatementStoreAllowance', value: undefined },
+    ]);
+
+    expect(outcomeTags(frames)).toEqual(['rejected', 'allocated']);
+    expect(recorded).toEqual([
+      { resource: 'AutoSigning', granted: false },
+      { resource: 'StatementStoreAllowance', granted: true },
+    ]);
+  });
+
+  // The core reads one outcome per requested resource; a short vector would
+  // desynchronise it against the request.
+  it('answers one outcome per resource even when all are refused', () => {
+    const { spec } = policy({ AutoSigning: false, StatementStoreAllowance: false });
+    const h = harness(undefined, undefined, spec);
+    const frames = listen(h);
+
+    request(h, [
+      { tag: 'AutoSigning', value: undefined },
+      { tag: 'StatementStoreAllowance', value: undefined },
+    ]);
+
+    expect(outcomeTags(frames)).toEqual(['rejected', 'rejected']);
+  });
+
+  it('records a grant the policy allows', () => {
+    const { spec, recorded } = policy({});
+    const h = harness(undefined, undefined, spec);
+    listen(h);
+    request(h, [{ tag: 'BulletinAllowance', value: undefined }]);
+
+    expect(recorded).toEqual([{ resource: 'BulletinAllowance', granted: true }]);
   });
 });

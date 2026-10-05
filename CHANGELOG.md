@@ -1,5 +1,226 @@
 # Changelog
 
+## 0.16.0
+
+The upstream stack moves to truapi `0.23`: `@parity/truapi` and
+`@parity/truapi-host` `0.18.0` → `0.23.0`, `@parity/truapi-provider` `0.2.1` →
+`0.3.1`. That is the line `@parity/product-sdk-host` `0.24.0` is on.
+
+### Breaking changes
+
+- **A product must be on truapi `0.23`.** Since `0.22`,
+  `ProductAccountTxPayload` carries a required `contacts` field — the contact
+  handles the call names, for the host to swap for accounts — on the wire as
+  well as in the type. A product on an earlier truapi sends a `createTransaction`
+  the core cannot decode. A call that names nobody passes `contacts: []`.
+- **`PermissionLogEntry` gained `productId`**, the product the core says asked.
+  Both permission prompts take the requesting `ProductContext` since truapi
+  `0.21`. An assertion on `tag` or `approved` is unaffected; one that deep-equals
+  a whole entry needs the field.
+- **A function-form `setUserConfirmationBehavior` sees reworked reviews.** The
+  core passes the review through as `value`, and the product-account reviews
+  now name the calling product beside what they review. `SignPayload` →
+  `Product` was the `HostSignPayloadRequest` itself and is now
+  `{ callingProductId?, request }`; `CreateTransaction` → `Product` was the
+  `ProductAccountTxPayload` and is now `{ callingProductId?, payload }`.
+  `SignRaw` and the statement-store review only gained `callingProductId`. The
+  value is typed `unknown`, so nothing flags the old path: `r.value.value.account`
+  becomes `r.value.value.request.account`.
+
+### Changed
+
+What the new core needed from the host. None of it was broken in a release; each
+would have broken with the bump alone.
+
+- **`createTransaction` would have hung.** The in-page signer
+  decoded the SSO `CreateTransactionRequest` with truapi's own
+  `ProductAccountTxPayload`, which now ends in `contacts`. The core does not send
+  that field over SSO — the pairing host has already substituted the contacts —
+  so every request would have failed to decode and gone unanswered. It now
+  decodes upstream's `SsoProductTxPayload`, pinned byte-for-byte to the
+  host-papp fixtures upstream tests against.
+- **The core's `verifiable` module is served.** truapi `0.21` split ring-VRF and
+  its powers of tau out of the core into `truapi_verifiable.js` and
+  `truapi_verifiable_bg.wasm`, fetched once a session connects by a
+  wasm-bindgen snippet that resolves `../../` against its own URL. `build.mjs`
+  copied neither file, so the fetch would have 404'd. Both are copied now, and
+  the snippet stays its own module, copied with its directory: inlined into a
+  chunk, its `../../` would climb out of `dist/host/` and find the files only
+  because that directory is served at the origin root. `build.mjs` fails if any
+  URL a snippet fetches does not resolve inside `dist/host/`.
+- **SSO `Cancel` is decoded.** truapi `0.21` appended it (index 24) for a
+  pairing host withdrawing a request; undecoded, each one would have reached the
+  console as a malformed message. It is acknowledged and otherwise ignored: every
+  request is answered in the tick it arrives, so there is nothing left to
+  withdraw.
+
+### Notes
+
+- **Naming another product's account goes to the network.** Since truapi
+  `0.22` the core admits it when that product's dotNS manifest grants the
+  caller `context`, and reads the manifest from Asset Hub before refusing — by
+  default the real Paseo endpoint. The refusal is still `PermissionDenied`.
+  Point Asset Hub's `rpcUrl` at `ws://127.0.0.1:9` to keep such a test hermetic.
+- **Blessed products skip remote prompts.** The core grants `peopl`, `dim2` and
+  `stash` (any dotNS TLD) every `RemotePermission` without asking, so with one
+  of those as `productId` nothing reaches `getPermissionLog()` and
+  `'reject-all'` does not refuse. Device permissions are still asked.
+- **`txExtVersion` is not honoured.** truapi `0.23` defines it (`0`: V5 general
+  if version 0 includes `VerifyMultiSignature`, else signed V4; non-zero: V5 on
+  that version). Building V5 needs runtime metadata the in-page signer does not
+  read, so every transaction the host builds is still a signed V4.
+- **Contacts are not served.** The host installs no `ContactsPlatform`, so
+  `contacts.pick` answers `Unsupported`, and a `createTransaction` whose
+  `contacts` is non-empty is refused as `NotSupported` ("this host resolves no
+  contacts") before it reaches the signer. A product that pays a contact cannot
+  be tested end to end here.
+- `TRUAPI_WIRE_SCHEMA_HASH` follows the new core.
+
+### Internal
+
+- `pnpm typecheck` covers the test product (`tsconfig.test.json`). esbuild
+  bundled it without type-checking it, so its missing `contacts` would have
+  surfaced only as a runtime decode failure.
+- The test product gained `contactsPick`, and `createTransaction` takes the
+  contact handles a call names.
+- Unit 209 → 215, integration 94 → 98.
+
+## 0.15.0
+
+Breaking for code driving `window.__TEST_HOST__` directly: `grantPermission()`
+and `revokePermission()` are now `Promise<void>` and must be awaited. The
+Playwright fixture already declared them async — fixture users change nothing.
+
+### Fixed
+
+- **`AutoSigning` made signing invisible to the host.** The capability hands the
+  core the product's subtree secret, so the core signs in its own worker: no host
+  callback runs and `getSigningLog()`, `getUserConfirmationLog()` and
+  `getPermissionLog()` stay empty around a valid signature. Not a broken
+  accessor. A suite that asserts on signing must decline the grant:
+
+  ```ts
+  createTestHostFixture({
+    productUrl: "http://localhost:3000",
+    behaviors: { resourceAllocation: { AutoSigning: false } },
+  });
+  ```
+
+  `setResourceAllocationBehavior(behavior)` takes `'approve-all'` (default),
+  `'reject-all'`, a record granting anything it does not mention, or — in-page
+  only — a function. Use the boot option when the product asks at startup; by
+  the time the setter runs the grant is made. Refused resources are answered
+  `Rejected`, one outcome per requested resource, so withholding `AutoSigning`
+  leaves `StatementStoreAllowance` and `BulletinAllowance` working.
+
+- **`revokePermission()` did not revoke.** It deleted the tag from the host's own
+  set; the core kept the stored `AllowAlways` and went on serving the product. No
+  re-prompt, nothing logged, and `getGrantedPermissions()` reporting a state the
+  core would not honour. Both calls now write `setPermissionAuthorizationStatus`.
+  Revoking writes `NotDetermined` — "ask again" — so pair it with
+  `setPermissionBehavior('reject-all')` for a refusal.
+  `initialState.grantedPermissions` is replayed into the core at boot.
+
+- **A grant the core could not store looked like it worked.** The request was
+  built from the tag alone and any failure was swallowed by a logging `catch`, so
+  an unknown tag left `getGrantedPermissions()` holding something the core had
+  never heard of. Unknown tags now reject. `Remote` is stored under its domain
+  list and takes it as a second argument:
+  `grantPermission('Remote', { domains: ['example.dot'] })`.
+
+- **`setResourceAllocationBehavior()` validates its argument**, as
+  `behaviors.resourceAllocation` already did. `{ AutoSignin: false }` was accepted
+  and then granted the resource it was meant to withhold. Unknown keys throw.
+
+- **Product storage is addressable by the product's own key.**
+  `getProductStorage()` is keyed by the namespaced form
+  (`truapi:product-storage:v1:<productIdLength>:<productId>:<localKey>`), and
+  suffix-matching it is ambiguous when a local key contains `:`. Use
+  `getProductStorageValue(localKey)` or `getProductStorageEntries()`.
+  `getProductStorage()` is unchanged.
+
+- **The published package contains its CHANGELOG.** `files` was `["dist"]`.
+
+- **`pnpm test:integration` rebuilds the host bundle.** It built only the test
+  product, so edits under `src/browser/` were tested against the previous build
+  unless you built first. CI always built first.
+
+### Added
+
+- `setResourceAllocationBehavior()`, `getResourceAllocationLog()`,
+  `clearResourceAllocationLog()` and `behaviors.resourceAllocation`.
+- `getProductStorageEntries()`, `getProductStorageValue(localKey)`.
+- `TRUAPI_WIRE_SCHEMA_HASH` — the wire schema the bundled core speaks. The
+  package version describes the JS codecs, not the vendored `.wasm`. `build.mjs`
+  reads it out of the compiled core and fails on drift.
+- Types: `AllocatableResourceTag`, `ResourceAllocationBehavior`,
+  `ResourceAllocationLogEntry`, `ProductStorageEntry`. `AllocatableResourceTag`
+  is guarded against the core's union at compile time.
+
+### Notes
+
+- An allocation passes two gates: a `ResourceAllocation` user confirmation
+  (all-or-nothing, denying it fails the whole request), then the allocation
+  itself (per resource). Prefer the second.
+- `ChainSubmit` is requested implicitly by the core on the call that needs it. A
+  product may also request it at connect — `@parity/product-sdk-signer` does, and
+  wraps it in a `catch` that only warns, so a failed request leaves no trace.
+- An account switch is observable by the product via
+  `account.connectionStatusSubscribe()`. Do not gate on `waitForConnection()`
+  after a switch: `getConnectionStatus()` tracks the product connection and only
+  moves when a frame arrives. `getChainStatus()` is the host session.
+- Unit 183 → 209, integration 77 → 94.
+
+## 0.14.0
+
+The upstream stack moves to truapi `0.18`. The core changed how it asks the host
+for consent — an answer now carries a lifetime, not just a verdict — added two
+host services every host must implement, and stopped rewriting dotNS links on
+their way to `navigateTo`.
+
+### Breaking changes
+
+- **Upstream bumped, and both sides of the wire move together.** `@parity/truapi` and `@parity/truapi-host` `0.17.0` → `0.18.0`, `@parity/truapi-provider` `0.2.0` → `0.2.1`. **A product on truapi `0.17` will not connect.** Note for anyone on `@parity/product-sdk`: its `@parity/product-sdk-host` dependency pins `@parity/truapi` `^0.17.0` as of `0.21.0`, the newest release at the time of writing, and a caret on a `0.x` version excludes `0.18`. Such a product cannot reach a `0.14` host until a product-sdk release moves to `0.18` — stay on `0.13.x` until then.
+- **A permission answer carries a lifetime.** The core replaced the host callbacks' `{ granted: boolean }` with `PermissionDecision` — `'AllowOnce' | 'AllowAlways' | 'Deny'` — and acts on the difference: a lasting grant is stored and never re-asked, a one-use grant is consumed by a single permission-gated operation and the next request prompts again. Two consequences for test code:
+  - **`PermissionLogEntry` gained `decision`**, and `UserConfirmationLogEntry` gained `decision` and `lifetimeAsked`. `approved` keeps its meaning — `false` only for `'Deny'`, so a one-use grant reads as an approval — and an assertion on `approved` or `tag` is unaffected. An assertion that deep-equals a whole entry needs the new fields.
+  - **`PermissionBehavior` and `UserConfirmationBehavior` widened.** Both take a third named mode, `'approve-once'`, and their function form may return a `PermissionDecision` as well as a boolean (`true` still reads as `'AllowAlways'`). They are now `DecisionBehavior<Req>` rather than `Behavior<Req>`; `Behavior` is unchanged and still backs navigation and notifications.
+- **`navigateTo` no longer resolves a dotNS link to `https://`.** `polkadot://foo.dot` reaches the host as `polkadot://foo.dot`, and `dot://foo.dot` is normalized to the same spelling, because the core now treats the dotNS schemes as app handoffs for the host's own URL handler rather than web addresses to rewrite. A test asserting on `getNavigationLog()[n].url` for a dotNS URL must change its expectation.
+- **External navigation is gated by the new `OpenUrl` device permission.** `navigateTo('https://…')` prompts for it on first use and is refused with `PermissionDenied` — never reaching the navigation log — when the host denies. The grant is device-wide, not per-host, so approving it once covers every later URL, and `mailto:` consumes it too; only the dotNS schemes bypass it. A test that set `setPermissionBehavior('reject-all')` and still expected an external navigation to be logged will now see an empty log. `'OpenUrl'` is a new `HostDevicePermissionRequest` variant.
+
+### Added
+
+- **`'approve-once'`**, wherever a consent behavior is set: `setPermissionBehavior`, `setUserConfirmationBehavior`, the `behaviors` boot option, and the fixture's own setters (the new `FixtureConsentBehavior` type, which is `FixtureBehavior` plus that mode). It is how you test a product that must survive being re-prompted — the core asks again on every request instead of once. `PermissionDecision` and `DecisionBehavior` are exported from the package root.
+- **`localStorage.subscribe` is served.** The core's `ProductStorage` trait gained `subscribeStorage`, a required method: it emits the key's current value, then one item per later write or clear. The host implements it over the same in-memory map product storage already used, so a test's `seedProductStorage(key, value)` and `clearProductStorage()` reach a subscribed product exactly as the product's own writes do — the control API no longer touches the map directly. A cleared key arrives as an absent value rather than ending the stream.
+- **`worker.beginOperation` / `endOperation` are served.** The core's new `ProductOperations` trait, through which a `Worker` product holds its runtime alive while work is pending. The host records each operation rather than acting on it, and exposes them: **`getOperationLog()`** (every operation in the order opened, with `endedAt` set once closed), **`getOpenOperations()`** (just what is still holding the runtime up — the oracle for a product leaking its own runtime), and **`clearOperationLog()`** (which leaves open operations endable). New exported type `OperationEntry`. Nothing is ever refused: `TooManyOpen` is a real host's back-pressure, and a test host imposing a limit would fail products for reasons no production host reproduces.
+- **`userConfirmation.confirmPermission` is served**, the review entry point the core uses for identity and account disclosures, whose answer keeps its lifetime. One behavior answers it and `confirmUserAction` alike, so a test sets a policy once and it holds whichever way the core asks; `lifetimeAsked` on the log entry says which one it was.
+
+### Fixed
+
+- **The statement store is a store again, not a relay — and its test controls are back.** 0.13.0 moved statement traffic onto the in-page People loopback and, in doing so, dropped three things without replacing them: `getSubmittedStatements`, `injectStatement` and `clearStatements` were removed from `TestHostAPI`, and the loopback that took over retained nothing and fanned nothing out. The result was a statement surface that could not be tested deterministically:
+  - **A submitted statement reached no subscriber.** `statement_submit` notified the SSO responder and stopped there; it was never delivered to a matching subscription. A product that submits a statement and watches for it — or two products sharing a topic — saw nothing.
+  - **There was no historical dump.** The protocol promises one: `RemoteStatementStoreSubscribeItem.isComplete` is `false` "while the host is still streaming the historical dump". The loopback answered a subscribe with an id and no statements, so a test had to win a race against the product's own subscribe or lose the statement. What did arrive came from the core's in-flight cache, one page, `isComplete` never reaching `true`.
+
+  The store now retains what is submitted, delivers it to every matching live subscription, and replays the matching set to a subscription opened later. **`getStatements()`**, **`getSubmittedStatements()`**, **`injectStatement(statement)`** and **`clearStatements()`** are on `TestHostAPI`, `window.__TEST_HOST__` and the Playwright fixture; new exported types `StatementEntry` and `StatementInput`.
+
+  Two things worth knowing about the restoration, because neither was true of the pre-0.13 implementation:
+  - **An injected statement is signed** with the active session identity, following the account across a switch. The core validates the proof and silently drops an unproven statement, so injecting an unsigned one would have looked like the delivery bug it replaced.
+  - **The host's own SSO signing traffic is excluded** from the retained set and from fan-out, identified by the session's own topic ids. It reaches the responder through `onSubmit` exactly as before, so signing travels the path it always did. Retaining it would replay stale signing requests into a re-subscribing session, and fanning it out would echo the core its own request; keeping it out also means `getSubmittedStatements()` shows the product's statements rather than a stream of encrypted session frames. `getSigningLog()` remains the oracle for signing.
+
+### Internal
+
+- Unit coverage grew from 156 to 183 tests, with new suites for the permission decisions and for pending operations, and a `loopback statement retention` suite pinning the replay, the fan-out and the session-traffic exclusion; the integration suite grew from 63 to 77, covering the `OpenUrl` gate, the lasting-vs-one-use prompt counts end to end, the storage subscription (including a test's own seed reaching a subscribed product), the operation lifecycle, and the statement store both ways round — seeded before the subscribe and after it.
+- The test product gained `subscribeLocalStorage`, `getReceivedLocalStorage`, `beginOperation`, `endOperation`, `statementSubmit`, `subscribeStatements` and `getReceivedStatements`, so the new services and the restored statement surface are exercised through the real protocol rather than against the handlers alone.
+- `toBehaviorMode` split in two at the page-config boundary: navigation and notification keep the two-mode check, the two consent decisions get a three-mode one. Both still read their mode set off the published type, so a mode added to `InitialBehaviors` and not to the check fails to compile.
+
+### Upstream note
+
+The generated doc on `SystemClient.navigateTo` says `mailto:`, `tel:`, `polkadot:`
+and `dot:` "consume no grant". Only the dotNS pair behaves that way: a `mailto:`
+URL is refused under a stored `OpenUrl` denial and prompts under a one-use grant,
+exactly as an `https://` URL does. The note on `RemotePermission::Domains` — that
+external navigation uses `OpenUrl` instead — matches what the core actually does.
+This changelog describes the observed behavior.
+
 ## 0.13.1
 
 Three parts of the host were declared to the core as absent and could not be

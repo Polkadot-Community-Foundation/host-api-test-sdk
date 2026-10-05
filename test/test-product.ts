@@ -153,11 +153,27 @@ declare global {
       localStorageWrite(key: string, value: string): Promise<Outcome>;
       localStorageRead(key: string): Promise<Outcome<{ value: string | null }>>;
       localStorageClear(key: string): Promise<Outcome>;
-      createTransaction(dotnsId: string, index: number): Promise<TransactionResult>;
+      subscribeLocalStorage(key: string): { unsubscribe(): void };
+      /** Every value `subscribeLocalStorage` has delivered; `null` for a cleared key. */
+      getReceivedLocalStorage(): Array<string | null>;
+      subscribeAccountStatus(): { unsubscribe(): void };
+      /** Every account connection status the core has pushed, in order. */
+      getReceivedAccountStatus(): string[];
+      beginOperation(label?: string): Promise<Outcome<{ id: number }>>;
+      endOperation(id: number): Promise<Outcome>;
+      /** `contactHandles` are the 32-byte handles the call claims to name. */
+      createTransaction(dotnsId: string, index: number, contactHandles?: string[]): Promise<TransactionResult>;
       createTransactionLegacy(publicKeyHex: string): Promise<TransactionResult>;
+      /** `contacts.pick`, reporting how the pick ended. */
+      contactsPick(): Promise<Outcome<{ outcome: string }>>;
       accountCreateProof(dotnsId: string, index: number): Promise<Outcome<{ proofHex: HexString; alias: HexString }>>;
       statementCreateProof(dotnsId: string, index: number, dataHex: string): Promise<Outcome<{ proof: StatementProof }>>;
       statementCreateProofAuthorized(dataHex: string): Promise<Outcome<{ proof: StatementProof }>>;
+      /** Proves and submits a statement carrying `topicHex` and `dataHex`. */
+      statementSubmit(topicHex: string, dataHex: string): Promise<Outcome>;
+      subscribeStatements(topicHex: string): { unsubscribe(): void };
+      /** One entry per delivered page: its statements' data, and `isComplete`. */
+      getReceivedStatements(): Array<{ data: Array<string | undefined>; isComplete: boolean }>;
     };
   }
 }
@@ -166,6 +182,9 @@ const receivedChatActions: HostChatActionSubscribeItem[] = [];
 const receivedChatRooms: string[][] = [];
 const receivedThemes: HostThemeSubscribeItem[] = [];
 const receivedLocales: string[] = [];
+const receivedLocalStorage: Array<string | null> = [];
+const receivedStatements: Array<{ data: Array<string | undefined>; isComplete: boolean }> = [];
+const receivedAccountStatus: string[] = [];
 
 let status: ConnectionStatus = 'disconnected';
 subscribeConnectionStatus((next) => {
@@ -372,7 +391,27 @@ async function init(): Promise<void> {
 
     localStorageClear: (key) => call(() => api.localStorage.clear({ key }), () => ({})),
 
-    createTransaction: (dotnsId, derivationIndex) =>
+    subscribeLocalStorage: (key) =>
+      collect(api.localStorage.subscribe({ request: { key } }), receivedLocalStorage, (item) =>
+        item.value === undefined ? null : new TextDecoder().decode(scale.hexToBytes(item.value)),
+      ),
+
+    getReceivedLocalStorage: () => [...receivedLocalStorage],
+
+    subscribeAccountStatus: () =>
+      collect(api.account.connectionStatusSubscribe(), receivedAccountStatus, (item) => item),
+
+    getReceivedAccountStatus: () => [...receivedAccountStatus],
+
+    beginOperation: (label) =>
+      call(
+        () => api.worker.beginOperation({ label }),
+        (value) => ({ id: value.id }),
+      ),
+
+    endOperation: (id) => call(() => api.worker.endOperation({ id }), () => ({})),
+
+    createTransaction: (dotnsId, derivationIndex, contactHandles = []) =>
       call(
         () =>
           api.signing.createTransaction({
@@ -381,6 +420,10 @@ async function init(): Promise<void> {
             callData: '0x0000',
             extensions: [] as TxPayloadExtension[],
             txExtVersion: 0,
+            // Required on the wire since truapi 0.22: the handles the call
+            // names, for the host to swap for accounts. Empty unless a spec
+            // passes some.
+            contacts: contactHandles.map((handle) => ({ bytes: scale.toHexString(handle) })),
           }),
         (value) => ({ signedHex: value.transaction }),
       ),
@@ -396,6 +439,12 @@ async function init(): Promise<void> {
             txExtVersion: 0,
           }),
         (value) => ({ signedHex: value.transaction }),
+      ),
+
+    contactsPick: () =>
+      call(
+        () => api.contacts.pick({}),
+        (value) => ({ outcome: value.outcome.tag }),
       ),
 
     accountCreateProof: (dotnsId, derivationIndex) =>
@@ -429,6 +478,36 @@ async function init(): Promise<void> {
         (value) => ({ proof: value.proof }),
       );
     },
+
+    statementSubmit: async (topicHex, dataHex) => {
+      const statement: Statement = {
+        topics: [scale.toHexString(topicHex)],
+        data: scale.toHexString(dataHex),
+      };
+      const proved = await call(
+        () => api.statementStore.createProofAuthorized(statement),
+        (value) => ({ proof: value.proof }),
+      );
+      if (!proved.ok) return proved;
+      return call(
+        () => api.statementStore.submit({ ...statement, proof: proved.proof }),
+        () => ({}),
+      );
+    },
+
+    subscribeStatements: (topicHex) =>
+      collect(
+        api.statementStore.subscribe({
+          request: { tag: 'MatchAll', value: [scale.toHexString(topicHex)] },
+        }),
+        receivedStatements,
+        (item) => ({
+          data: item.statements.map((statement) => statement.data),
+          isComplete: item.isComplete,
+        }),
+      ),
+
+    getReceivedStatements: () => [...receivedStatements],
   };
 
   function requestRemotePermission(permission: RemotePermission) {

@@ -13,6 +13,7 @@
  * signing assertion awaits the answer rather than reading it off a log.
  */
 
+import { readdirSync } from 'node:fs';
 import { test, expect } from '@playwright/test';
 import type { Frame, Page } from '@playwright/test';
 import { compactFromU8a, hexToU8a, u8aToHex } from '@polkadot/util';
@@ -66,6 +67,16 @@ async function loadHostAndProduct(page: Page, hostUrl: string, productUrl: strin
   );
   await expect(frameLocator.locator('#status[data-ready="true"]')).toBeAttached({ timeout: 30_000 });
   return getProductFrame(page, productUrl);
+}
+
+/**
+ * A subscription's items arrive asynchronously, so a spec waits for the shape
+ * it expects rather than reading the sink once.
+ */
+async function expectStorageItems(product: Frame, expected: Array<string | null>): Promise<void> {
+  await expect
+    .poll(() => product.evaluate(() => window.__TEST_PRODUCT__.getReceivedLocalStorage()))
+    .toEqual(expected);
 }
 
 /** Read the product account key the test product received from the host. */
@@ -304,6 +315,11 @@ test.describe('Product account derivation', () => {
       productUrl: productServer.url,
       productId: 'other-product.dot',
       accounts: ['alice'],
+      // Since truapi 0.22 the core admits another product's account when that
+      // product's dotNS manifest grants the caller `context`, and looks the
+      // manifest up on Asset Hub before refusing. An unreachable RPC keeps the
+      // refusal the same and the suite off the network.
+      networks: [{ ...PASEO_ASSET_HUB, rpcUrl: 'ws://127.0.0.1:9' }],
     });
 
     try {
@@ -392,6 +408,32 @@ test.describe('Permission handling', () => {
 
       const log = await page.evaluate(() => window.__TEST_HOST__.getPermissionLog());
       expect(log.some((entry) => entry.tag === 'ChainSubmit' && !entry.approved)).toBe(true);
+    } finally {
+      await host.close();
+    }
+  });
+
+  // Since truapi 0.21 the core hands both prompts the asking product's
+  // `ProductContext`. A non-default id proves the log reads it from there
+  // rather than from the host's own config.
+  test('the permission log names the product the core says asked', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      productId: 'permission-probe.dot',
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.requestChainSubmit()));
+      expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.requestDevicePermission('Camera')));
+
+      const log = await page.evaluate(() => window.__TEST_HOST__.getPermissionLog());
+      expect(log.map((entry) => [entry.tag, entry.productId])).toEqual([
+        ['ChainSubmit', 'permission-probe.dot'],
+        ['Camera', 'permission-probe.dot'],
+      ]);
     } finally {
       await host.close();
     }
@@ -500,9 +542,10 @@ test.describe('Navigation', () => {
 
       const log = await page.evaluate(() => window.__TEST_HOST__.getNavigationLog());
       expect(log).toHaveLength(1);
-      // The core resolves the dotNS scheme before handing the URL to the host,
-      // so what the host records is the https form, not what the product typed.
-      expect(log[0].url).toBe('https://example.dot/settings');
+      // A dotNS link is an app handoff, so the core categorizes it and passes
+      // it through for the host's own URL handler rather than rewriting it to
+      // an https form.
+      expect(log[0].url).toBe('polkadot://example.dot/settings');
       expect(typeof log[0].timestamp).toBe('number');
     } finally {
       await host.close();
@@ -519,13 +562,14 @@ test.describe('Navigation', () => {
       const product = await loadHostAndProduct(page, host.url, productServer.url);
 
       await product.evaluate(() => window.__TEST_PRODUCT__.navigateTo('polkadot://foo.dot'));
-      await product.evaluate(() => window.__TEST_PRODUCT__.navigateTo('polkadot://bar.dot/page'));
+      await product.evaluate(() => window.__TEST_PRODUCT__.navigateTo('dot://bar.dot/page'));
 
       const log = await page.evaluate(() => window.__TEST_HOST__.getNavigationLog());
-      // dotNS-resolved, in the order the product asked for them.
+      // In the order the product asked for them, and normalized: `dot:` is the
+      // same app-handoff scheme as `polkadot:` and arrives spelled that way.
       expect(log.map((entry) => entry.url)).toEqual([
-        'https://foo.dot',
-        'https://bar.dot/page',
+        'polkadot://foo.dot',
+        'polkadot://bar.dot/page',
       ]);
     } finally {
       await host.close();
@@ -570,6 +614,69 @@ test.describe('Navigation', () => {
       expect(log.some((entry) => entry.url.includes('blocked'))).toBe(true);
     } finally {
       await host.close();
+    }
+  });
+
+  test('an external URL is gated by the OpenUrl device permission, a dotNS link is not', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+      behaviors: { permission: 'reject-all' },
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      const external = await product.evaluate(() =>
+        window.__TEST_PRODUCT__.navigateTo('https://example.com/page'),
+      );
+      expect(external).toEqual({ ok: false, error: 'PermissionDenied' });
+
+      // The dotNS schemes are app handoffs the core never gates, so this one
+      // reaches the host under the very same denial.
+      expectOk(
+        await product.evaluate(() => window.__TEST_PRODUCT__.navigateTo('polkadot://ok.dot')),
+      );
+
+      expect(
+        await page.evaluate(() => window.__TEST_HOST__.getNavigationLog().map((e) => e.url)),
+      ).toEqual(['polkadot://ok.dot']);
+      expect(
+        await page.evaluate(() => window.__TEST_HOST__.getPermissionLog().map((e) => e.tag)),
+      ).toEqual(['OpenUrl']);
+    } finally {
+      await host.close();
+    }
+  });
+
+  // The clearest end-to-end proof that the two grant lifetimes differ: a
+  // lasting grant is asked for once, a one-use grant on every call.
+  test('a one-use OpenUrl grant is re-asked per URL, a lasting one is asked once', async ({ page }) => {
+    for (const [mode, expected] of [
+      ['approve-once', 2],
+      ['approve-all', 1],
+    ] as const) {
+      const host = await createTestHostServer({
+        productUrl: productServer.url,
+        accounts: ['alice'],
+        behaviors: { permission: mode },
+      });
+
+      try {
+        const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+        expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.navigateTo('https://a.test/')));
+        expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.navigateTo('https://b.test/')));
+
+        const log = await page.evaluate(() => window.__TEST_HOST__.getPermissionLog());
+        expect(log.filter((entry) => entry.tag === 'OpenUrl')).toHaveLength(expected);
+        expect(log.every((entry) => entry.approved)).toBe(true);
+        expect(
+          await page.evaluate(() => window.__TEST_HOST__.getNavigationLog()),
+        ).toHaveLength(2);
+      } finally {
+        await host.close();
+      }
     }
   });
 });
@@ -1076,6 +1183,58 @@ test.describe('Chat', () => {
   });
 });
 
+// ── Contacts ────────────────────────────────────────────────────────
+
+test.describe('Contacts', () => {
+
+  // truapi 0.22 added the `Contacts` trait, served through an optional
+  // `ContactsPlatform`. This host installs none, so the core answers the
+  // product itself — `Unsupported`, which a product can tell apart from a
+  // dismissal it would retry.
+  test('contacts.pick answers Unsupported: the host installs no contact picker', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      expect(await product.evaluate(() => window.__TEST_PRODUCT__.contactsPick())).toEqual({
+        ok: false,
+        error: 'Unsupported',
+      });
+    } finally {
+      await host.close();
+    }
+  });
+
+  // The same gap seen from a transaction. A call that names a contact needs
+  // the host to turn the handle back into an account before anything is
+  // signed; with no `ContactsPlatform` nothing can, and the core refuses the
+  // whole call as `NotSupported`. (`UnknownContact` is the answer of a host
+  // that resolves contacts and does not recognise this one.)
+  test('a transaction naming a contact is refused before it reaches the signer', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      expect(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.createTransaction('test-product.dot', 0, [`0x${'11'.repeat(32)}`]),
+        ),
+      ).toEqual({ ok: false, error: 'NotSupported: this host resolves no contacts' });
+      expect(await page.evaluate(() => window.__TEST_HOST__.getSigningLog())).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+});
+
 // ── Preimage ────────────────────────────────────────────────────────
 
 test.describe('Preimage', () => {
@@ -1532,6 +1691,39 @@ test.describe('Local storage', () => {
     }
   });
 
+  test('an entry is addressable by the key the product itself used', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      // A local key containing `:` is what makes suffix matching ambiguous.
+      expectOk(
+        await product.evaluate(() => window.__TEST_PRODUCT__.localStorageWrite('demo:mykey', 'hello')),
+      );
+
+      expect(
+        await page.evaluate(() => window.__TEST_HOST__.getProductStorageValue('demo:mykey')),
+      ).toBe('hello');
+      expect(
+        await page.evaluate(() => window.__TEST_HOST__.getProductStorageValue('mykey')),
+      ).toBeUndefined();
+
+      const entries = await page.evaluate(() => window.__TEST_HOST__.getProductStorageEntries());
+      expect(entries).toHaveLength(1);
+      expect(entries[0].localKey).toBe('demo:mykey');
+      expect(entries[0].value).toBe('hello');
+      // The namespaced key is still there, and is what `seedProductStorage` takes.
+      expect(entries[0].key).toContain('test-product.dot');
+      expect(entries[0].key).not.toBe('demo:mykey');
+    } finally {
+      await host.close();
+    }
+  });
+
   test('a product resumes from a snapshot the test seeded back verbatim', async ({ page }) => {
     const host = await createTestHostServer({
       productUrl: productServer.url,
@@ -1557,6 +1749,812 @@ test.describe('Local storage', () => {
         await product.evaluate(() => window.__TEST_PRODUCT__.localStorageRead('resume-token')),
       );
       expect(read.value).toBe('abc');
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('a subscription replays the current value, then every later change', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.localStorageWrite('watched', 'one')));
+      await product.evaluate(() => window.__TEST_PRODUCT__.subscribeLocalStorage('watched'));
+      await expectStorageItems(product, ['one']);
+
+      expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.localStorageWrite('watched', 'two')));
+      await expectStorageItems(product, ['one', 'two']);
+
+      // A clear arrives as an absent value rather than ending the stream.
+      expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.localStorageClear('watched')));
+      await expectStorageItems(product, ['one', 'two', null]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('a subscription opens on a miss with no value', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      await product.evaluate(() => window.__TEST_PRODUCT__.subscribeLocalStorage('never-written'));
+      await expectStorageItems(product, [null]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('a subscription sees what the TEST seeded, not only what the product wrote', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      // Round-trip, as above: the namespaced key is only ever replayed.
+      expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.localStorageWrite('seeded', 'first')));
+      const [key] = Object.keys(await page.evaluate(() => window.__TEST_HOST__.getProductStorage()));
+
+      await product.evaluate(() => window.__TEST_PRODUCT__.subscribeLocalStorage('seeded'));
+      await expectStorageItems(product, ['first']);
+
+      await page.evaluate((k) => window.__TEST_HOST__.seedProductStorage(k, 'second'), key);
+      await expectStorageItems(product, ['first', 'second']);
+
+      await page.evaluate(() => window.__TEST_HOST__.clearProductStorage());
+      await expectStorageItems(product, ['first', 'second', null]);
+    } finally {
+      await host.close();
+    }
+  });
+});
+
+// ── Account switching, observed from the product ────────────────────
+
+test.describe('Account switching', () => {
+
+  // `switchAccount` deliberately does not reload the iframe, which reads like
+  // the product cannot notice. It can: the core pushes the drop and the
+  // reconnect down the product's own account subscription.
+  test('a switch reaches a subscribed product as Disconnected then Connected', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice', 'bob'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      await product.evaluate(() => window.__TEST_PRODUCT__.subscribeAccountStatus());
+      await expect
+        .poll(() => product.evaluate(() => window.__TEST_PRODUCT__.getReceivedAccountStatus()))
+        .toEqual(['Connected']);
+
+      await page.evaluate(() => window.__TEST_HOST__.switchAccount('bob'));
+
+      await expect
+        .poll(() => product.evaluate(() => window.__TEST_PRODUCT__.getReceivedAccountStatus()))
+        .toEqual(['Connected', 'Disconnected', 'Connected']);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('the product keeps working after a switch, with no reload', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice', 'bob'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+      await page.evaluate(() => window.__TEST_HOST__.switchAccount('bob'));
+
+      // No page.reload() anywhere: the same frame signs under the new identity.
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x0102'),
+        ),
+      );
+    } finally {
+      await host.close();
+    }
+  });
+
+  // The trap behind "a test just hangs": the host's own view of the product
+  // connection only moves when a frame arrives, and a switch sends none.
+  test('getConnectionStatus stays disconnected until the product next talks', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice', 'bob'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+      await page.evaluate(() => window.__TEST_HOST__.switchAccount('bob'));
+
+      // The host session is up; only the product-traffic flag is not.
+      expect(await page.evaluate(() => window.__TEST_HOST__.getChainStatus())).toBe('connected');
+      expect(await page.evaluate(() => window.__TEST_HOST__.getConnectionStatus())).toBe(
+        'disconnected',
+      );
+
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x0102'),
+        ),
+      );
+      expect(await page.evaluate(() => window.__TEST_HOST__.getConnectionStatus())).toBe(
+        'connected',
+      );
+    } finally {
+      await host.close();
+    }
+  });
+});
+
+// ── Resource allocation and signing observability ───────────────────
+
+test.describe('Resource allocation policy', () => {
+  /** The reporter's sequence: clear every log, sign, then read all three back. */
+  async function signAndReadLogs(page: Page, product: Frame) {
+    await page.evaluate(() => {
+      window.__TEST_HOST__.clearSigningLog();
+      window.__TEST_HOST__.clearUserConfirmationLog();
+      window.__TEST_HOST__.clearPermissionLog();
+    });
+    const signed = expectOk(
+      await product.evaluate(() =>
+        window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x0102'),
+      ),
+    );
+    const logs = await page.evaluate(() => ({
+      signing: window.__TEST_HOST__.getSigningLog().map((entry) => entry.type),
+      confirmation: window.__TEST_HOST__.getUserConfirmationLog().map((entry) => entry.tag),
+    }));
+    return { signed, logs };
+  }
+
+  const allocate = (product: Frame, tags: string[]) =>
+    product.evaluate(
+      (names) =>
+        window.__TEST_PRODUCT__.requestResourceAllocation(
+          names.map((tag) => ({ tag })) as never,
+        ),
+      tags,
+    );
+
+  // Documents the trap rather than asserting it is fine: a product holding
+  // AutoSigning is signed for inside the core, so the host sees nothing.
+  test('granting AutoSigning makes signing invisible to the host', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      const before = await signAndReadLogs(page, product);
+      expect(before.logs.signing).toEqual(['raw']);
+
+      expectOk(await allocate(product, ['AutoSigning']));
+
+      const after = await signAndReadLogs(page, product);
+      // The signature is real; the host simply never saw the request.
+      expect(after.signed.signature).toMatch(/^0x[0-9a-f]+$/);
+      expect(after.logs).toEqual({ signing: [], confirmation: [] });
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('withholding AutoSigning keeps every signature in the signing log', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+      behaviors: { resourceAllocation: { AutoSigning: false } },
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      const outcomes = expectOk(await allocate(product, ['AutoSigning', 'StatementStoreAllowance']));
+      // Selective: the allowance a product needs is still granted.
+      expect(outcomes.outcomes).toEqual(['Rejected', 'Allocated']);
+
+      const { signed, logs } = await signAndReadLogs(page, product);
+      expect(signed.signature).toMatch(/^0x[0-9a-f]+$/);
+      expect(logs).toEqual({ signing: ['raw'], confirmation: ['SignRaw'] });
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('a withheld AutoSigning grant leaves authorized statement proofs working', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+      behaviors: { resourceAllocation: { AutoSigning: false } },
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+      expectOk(await allocate(product, ['StatementStoreAllowance']));
+
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.statementCreateProofAuthorized('0xaabb'),
+        ),
+      );
+    } finally {
+      await host.close();
+    }
+  });
+
+  // Two gates sit in front of an allocation, and they behave differently.
+  // The confirmation is all-or-nothing and fails the product's whole request;
+  // the resource behavior answers per resource with a well-formed outcome.
+  test('denying the ResourceAllocation confirmation fails the whole request', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      await page.evaluate(() =>
+        window.__TEST_HOST__.setUserConfirmationBehavior(
+          (review) => review.tag !== 'ResourceAllocation',
+        ),
+      );
+
+      const refused = await allocate(product, ['AutoSigning']);
+      expect(refused.ok).toBe(false);
+
+      // And with the grant never made, signing is observable again — the same
+      // outcome as `resourceAllocation`, reached through the older lever.
+      const { logs } = await signAndReadLogs(page, product);
+      expect(logs.signing).toEqual(['raw']);
+    } finally {
+      await host.close();
+    }
+  });
+
+  // The review names the resources, so a test can be selective at this gate too.
+  test('the ResourceAllocation review carries the resources being asked for', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+      await allocate(product, ['AutoSigning', 'BulletinAllowance']);
+
+      const tags = await page.evaluate(() =>
+        window.__TEST_HOST__.getUserConfirmationLog().map((entry) => entry.tag),
+      );
+      expect(tags).toContain('ResourceAllocation');
+    } finally {
+      await host.close();
+    }
+  });
+
+  // The core triggers `ChainSubmit` implicitly, on the business call that needs
+  // it. A product may ALSO request it explicitly at connect — product-sdk's
+  // signer does, by default — which this test product deliberately does not, so
+  // what is pinned here is the core's own timing.
+  test('the core requests ChainSubmit on the signing call, not at connect', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      expect(await page.evaluate(() => window.__TEST_HOST__.getPermissionLog())).toEqual([]);
+
+      expectOk(await allocate(product, ['StatementStoreAllowance']));
+      expect(await page.evaluate(() => window.__TEST_HOST__.getPermissionLog())).toEqual([]);
+
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x0102'),
+        ),
+      );
+      expect(
+        await page.evaluate(() => window.__TEST_HOST__.getPermissionLog().map((e) => e.tag)),
+      ).toEqual(['ChainSubmit']);
+    } finally {
+      await host.close();
+    }
+  });
+
+  // A grant the core has stored is not re-asked, so a test that revokes and
+  // expects a fresh prompt is really testing whether the revoke reached the
+  // core at all. Before 0.15 it did not.
+  test('revoking returns the product to being asked', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+      const tags = () =>
+        page.evaluate(() => window.__TEST_HOST__.getPermissionLog().map((e) => e.tag));
+
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x01'),
+        ),
+      );
+      expect(await tags()).toEqual(['ChainSubmit']);
+
+      // Signing again reuses the stored grant: no second prompt.
+      await page.evaluate(() => window.__TEST_HOST__.clearPermissionLog());
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x02'),
+        ),
+      );
+      expect(await tags()).toEqual([]);
+
+      // After a revoke it is asked again.
+      await page.evaluate(async () => {
+        await window.__TEST_HOST__.revokePermission('ChainSubmit');
+        window.__TEST_HOST__.clearPermissionLog();
+      });
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x03'),
+        ),
+      );
+      expect(await tags()).toEqual(['ChainSubmit']);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('a revoked permission the host then denies actually blocks the product', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x01'),
+        ),
+      );
+
+      await page.evaluate(async () => {
+        window.__TEST_HOST__.setPermissionBehavior('reject-all');
+        await window.__TEST_HOST__.revokePermission('ChainSubmit');
+        window.__TEST_HOST__.clearPermissionLog();
+      });
+
+      const refused = await product.evaluate(() =>
+        window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x02'),
+      );
+      expect(refused.ok).toBe(false);
+      expect(
+        await page.evaluate(() =>
+          window.__TEST_HOST__.getPermissionLog().map((e) => `${e.tag}:${e.decision}`),
+        ),
+      ).toEqual(['ChainSubmit:Deny']);
+    } finally {
+      await host.close();
+    }
+  });
+
+  // The complement of the revoke tests: a grant the host makes on the product's
+  // behalf has to land in the core too, or the product is asked anyway. This
+  // one comes in through `initialState`, which is replayed after the runtime
+  // starts — the only path that writes the core before the product's first frame.
+  test('a permission pre-granted at boot is never asked for', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+      initialState: { grantedPermissions: ['ChainSubmit'] },
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x0102'),
+        ),
+      );
+
+      // Signing needs `ChainSubmit`, and the stored grant answered for it.
+      expect(await page.evaluate(() => window.__TEST_HOST__.getPermissionLog())).toEqual([]);
+      expect(await page.evaluate(() => window.__TEST_HOST__.getGrantedPermissions())).toContain(
+        'ChainSubmit',
+      );
+    } finally {
+      await host.close();
+    }
+  });
+
+  // A grant the core cannot store must fail loudly. It used to be swallowed:
+  // `getGrantedPermissions()` gained the tag, the core gained nothing.
+  test('granting a permission the core does not know rejects', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      await loadHostAndProduct(page, host.url, productServer.url);
+
+      const failure = await page.evaluate(async () => {
+        try {
+          await window.__TEST_HOST__.grantPermission('TransactionSubmit');
+          return null;
+        } catch (error) {
+          return String(error);
+        }
+      });
+      expect(failure).toMatch(/unknown permission "TransactionSubmit"/);
+      // And the host's own view did not drift: the write failed, so neither moved.
+      expect(await page.evaluate(() => window.__TEST_HOST__.getGrantedPermissions())).not.toContain(
+        'TransactionSubmit',
+      );
+    } finally {
+      await host.close();
+    }
+  });
+
+  // `Remote` is the one permission whose stored decision includes a payload.
+  test('a payload-carrying permission needs its payload', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      await loadHostAndProduct(page, host.url, productServer.url);
+
+      const attempt = (value?: unknown) =>
+        page.evaluate(async (v) => {
+          try {
+            await window.__TEST_HOST__.grantPermission('Remote', v);
+            return null;
+          } catch (error) {
+            return String(error);
+          }
+        }, value);
+
+      expect(await attempt()).toMatch(/carries a payload/);
+      expect(await attempt({ domains: ['example.dot'] })).toBeNull();
+      expect(await page.evaluate(() => window.__TEST_HOST__.getGrantedPermissions())).toContain(
+        'Remote',
+      );
+    } finally {
+      await host.close();
+    }
+  });
+
+  // The setter validates on the same terms as the boot option: a misspelled key
+  // would otherwise grant the resource it was written to withhold.
+  test('setResourceAllocationBehavior refuses an unknown resource', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      const failure = await page.evaluate(() => {
+        try {
+          window.__TEST_HOST__.setResourceAllocationBehavior({ AutoSignin: false } as never);
+          return null;
+        } catch (error) {
+          return String(error);
+        }
+      });
+      expect(failure).toMatch(/invalid resourceAllocation resource: "AutoSignin"/);
+
+      // The rejected call left the previous behavior in place, rather than a
+      // half-applied one: auto-signing is still allocated.
+      expectOk(await allocate(product, ['AutoSigning']));
+      const log = await page.evaluate(() => window.__TEST_HOST__.getResourceAllocationLog());
+      expect(log.map((entry) => [entry.resource, entry.granted])).toEqual([['AutoSigning', true]]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('the allocation log records what was asked and what was answered', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+      behaviors: { resourceAllocation: { AutoSigning: false } },
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+      await allocate(product, ['AutoSigning', 'BulletinAllowance']);
+
+      const log = await page.evaluate(() => window.__TEST_HOST__.getResourceAllocationLog());
+      expect(log.map((entry) => [entry.resource, entry.granted])).toEqual([
+        ['AutoSigning', false],
+        ['BulletinAllowance', true],
+      ]);
+      expect(log[0].productId).toBe('test-product.dot');
+
+      await page.evaluate(() => window.__TEST_HOST__.clearResourceAllocationLog());
+      expect(await page.evaluate(() => window.__TEST_HOST__.getResourceAllocationLog())).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
+});
+
+// ── Statement store ─────────────────────────────────────────────────
+
+test.describe('Statement store', () => {
+  const TOPIC = `0x${'11'.repeat(32)}` as const;
+  const OTHER_TOPIC = `0x${'22'.repeat(32)}` as const;
+
+  /** The data of every statement the product has been delivered, in order. */
+  async function receivedData(product: Frame): Promise<Array<string | undefined>> {
+    const pages = await product.evaluate(() => window.__TEST_PRODUCT__.getReceivedStatements());
+    return pages.flatMap((page) => page.data);
+  }
+
+  test('a submitted statement is recorded and reaches a live subscriber', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      await product.evaluate((t) => window.__TEST_PRODUCT__.subscribeStatements(t), TOPIC);
+      expectOk(
+        await product.evaluate(
+          (t) => window.__TEST_PRODUCT__.statementSubmit(t, '0xcafe'),
+          TOPIC,
+        ),
+      );
+
+      await expect.poll(() => receivedData(product)).toEqual(['0xcafe']);
+
+      const submitted = await page.evaluate(() => window.__TEST_HOST__.getSubmittedStatements());
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0]).toMatchObject({ topics: [TOPIC], data: '0xcafe', fromProduct: true });
+      // Submitted through `createProofAuthorized`, so it carries a real proof.
+      expect(submitted[0].proof?.signature).toMatch(/^0x[0-9a-f]{128}$/);
+    } finally {
+      await host.close();
+    }
+  });
+
+  // The regression this whole surface exists for: a test that seeds before the
+  // product subscribes must not lose the statement to the race.
+  test('an injected statement is replayed to a subscription opened afterwards', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      await page.evaluate(
+        (t) => window.__TEST_HOST__.injectStatement({ topics: [t], data: '0xdead' }),
+        TOPIC,
+      );
+
+      // Subscribed only now — the statement is already in the store.
+      await product.evaluate((t) => window.__TEST_PRODUCT__.subscribeStatements(t), TOPIC);
+      await expect.poll(() => receivedData(product)).toEqual(['0xdead']);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('an injected statement reaches a subscriber already listening', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      await product.evaluate((t) => window.__TEST_PRODUCT__.subscribeStatements(t), TOPIC);
+      await page.evaluate(
+        (t) => window.__TEST_HOST__.injectStatement({ topics: [t], data: '0xbeef' }),
+        TOPIC,
+      );
+
+      await expect.poll(() => receivedData(product)).toEqual(['0xbeef']);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('a statement on another topic is not delivered', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      await product.evaluate((t) => window.__TEST_PRODUCT__.subscribeStatements(t), TOPIC);
+      await page.evaluate(
+        (t) => window.__TEST_HOST__.injectStatement({ topics: [t], data: '0xf00d' }),
+        OTHER_TOPIC,
+      );
+      await page.evaluate(
+        (t) => window.__TEST_HOST__.injectStatement({ topics: [t], data: '0xbeef' }),
+        TOPIC,
+      );
+
+      // The matching one arrives; the other never does, whatever the ordering.
+      await expect.poll(() => receivedData(product)).toEqual(['0xbeef']);
+      expect(await page.evaluate(() => window.__TEST_HOST__.getStatements())).toHaveLength(2);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('the host\'s own signing traffic stays out of the statement log', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      // Signing is an SSO round trip over this very store.
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x0102'),
+        ),
+      );
+
+      expect(await page.evaluate(() => window.__TEST_HOST__.getStatements())).toEqual([]);
+      // The signature itself did happen — it is just not statement-log traffic.
+      expect(await page.evaluate(() => window.__TEST_HOST__.getSigningLog())).not.toHaveLength(0);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('clearStatements empties the log and leaves signing working', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      await page.evaluate(
+        (t) => window.__TEST_HOST__.injectStatement({ topics: [t], data: '0xdead' }),
+        TOPIC,
+      );
+      expect(await page.evaluate(() => window.__TEST_HOST__.getStatements())).toHaveLength(1);
+
+      await page.evaluate(() => window.__TEST_HOST__.clearStatements());
+      expect(await page.evaluate(() => window.__TEST_HOST__.getStatements())).toEqual([]);
+
+      expectOk(
+        await product.evaluate(() =>
+          window.__TEST_PRODUCT__.signRawProduct('test-product.dot', 0, '0x0304'),
+        ),
+      );
+    } finally {
+      await host.close();
+    }
+  });
+});
+
+// ── Pending operations ──────────────────────────────────────────────
+
+test.describe('Pending operations', () => {
+
+  test('an operation is recorded open, then closed, and reaches the host log', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+      // `worker.beginOperation` is reached only through the Worker protocol
+      // trait, so no other execution kind can call it.
+      executionKind: 'Worker',
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      expect(await page.evaluate(() => window.__TEST_HOST__.getOpenOperations())).toEqual([]);
+
+      const { id } = expectOk(
+        await product.evaluate(() => window.__TEST_PRODUCT__.beginOperation('indexing')),
+      );
+
+      const open = await page.evaluate(() => window.__TEST_HOST__.getOpenOperations());
+      expect(open).toHaveLength(1);
+      expect(open[0]).toMatchObject({ id, label: 'indexing', endedAt: undefined });
+      expect(open[0].productId).toBe('test-product.dot');
+
+      expectOk(await product.evaluate((n) => window.__TEST_PRODUCT__.endOperation(n), id));
+
+      expect(await page.evaluate(() => window.__TEST_HOST__.getOpenOperations())).toEqual([]);
+      const log = await page.evaluate(() => window.__TEST_HOST__.getOperationLog());
+      expect(log).toHaveLength(1);
+      expect(typeof log[0].endedAt).toBe('number');
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('ending an operation twice is accepted', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+      executionKind: 'Worker',
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      const { id } = expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.beginOperation()));
+      expectOk(await product.evaluate((n) => window.__TEST_PRODUCT__.endOperation(n), id));
+      expectOk(await product.evaluate((n) => window.__TEST_PRODUCT__.endOperation(n), id));
+
+      expect(await page.evaluate(() => window.__TEST_HOST__.getOperationLog())).toHaveLength(1);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test('clearOperationLog leaves an open operation endable', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+      executionKind: 'Worker',
+    });
+
+    try {
+      const product = await loadHostAndProduct(page, host.url, productServer.url);
+
+      const { id } = expectOk(await product.evaluate(() => window.__TEST_PRODUCT__.beginOperation('keep')));
+      await page.evaluate(() => window.__TEST_HOST__.clearOperationLog());
+
+      expect(await page.evaluate(() => window.__TEST_HOST__.getOperationLog())).toEqual([]);
+      expect(await page.evaluate(() => window.__TEST_HOST__.getOpenOperations())).toHaveLength(1);
+
+      expectOk(await product.evaluate((n) => window.__TEST_PRODUCT__.endOperation(n), id));
+      expect(await page.evaluate(() => window.__TEST_HOST__.getOpenOperations())).toEqual([]);
     } finally {
       await host.close();
     }
@@ -1818,6 +2816,50 @@ test.describe('Statement store proof', () => {
 // ── Session and connection state ───────────────────────────────────
 
 test.describe('Session and connection state', () => {
+
+  /**
+   * Since truapi 0.21 the core fetches `verifiable` (ring-VRF and its powers of
+   * tau) as a separate module once a session connects, through a wasm-bindgen
+   * snippet. Nothing on the page reports a failed load — the core tries again
+   * when a ring-VRF operation first runs — and a 200 for each file does not
+   * prove the module instantiated.
+   *
+   * So the check runs inside the core's own worker: importing the snippet
+   * there yields the very instance the core started, and its exports throw
+   * until the core has fetched and instantiated `verifiable`.
+   */
+  test('the core loads and starts its on-demand verifiable module', async ({ page }) => {
+    const host = await createTestHostServer({
+      productUrl: productServer.url,
+      accounts: ['alice'],
+    });
+
+    try {
+      await loadHostAndProduct(page, host.url, productServer.url);
+      const [worker] = page.workers();
+      // The snippet directory carries a content hash, so read it off the build.
+      const snippets = readdirSync(new URL('../dist/host/snippets/', import.meta.url));
+      expect(snippets).toHaveLength(1);
+
+      await expect
+        .poll(
+          () =>
+            worker.evaluate(async (path) => {
+              try {
+                const snippet = await import(new URL(path, self.location.href).href);
+                // `alias` answers a SCALE `Result<[u8; 32], String>`: a tag byte and 32.
+                return snippet.alias(new Uint8Array(32), new Uint8Array(32)).length;
+              } catch (error) {
+                return String(error);
+              }
+            }, `/snippets/${snippets[0]}/inline0.js`),
+          { timeout: 15_000 },
+        )
+        .toBe(33);
+    } finally {
+      await host.close();
+    }
+  });
 
   test('the host session activates and the product reports connected', async ({ page }) => {
     const host = await createTestHostServer({

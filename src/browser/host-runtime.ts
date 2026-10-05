@@ -27,11 +27,22 @@ import { deriveDev, deriveFromUri } from './dev-accounts.js';
 import { createHostWorker } from './host-worker.js';
 import { createLoopbackStore } from './loopback-chain.js';
 import { resolveProductAccount } from './product-accounts.js';
-import type { ResponderSession, SigningLogEntry, SsoResponder } from './sso/responder.js';
+import type {
+  ResourcePolicy,
+  ResponderSession,
+  SigningLogEntry,
+  SsoResponder,
+} from './sso/responder.js';
 import { createSsoResponder } from './sso/responder.js';
 import type { ResolveAccount } from './sso/ring-vrf.js';
 import { encodeExternalPairedSession } from './sso/session-blob.js';
-import type { DevicePermissionStatus, InitialBehaviors, InitialState, TestHostAPI } from '../types.js';
+import { decideResource, parseResourceAllocationBehavior } from '../types.js';
+import type {
+  DevicePermissionStatus,
+  InitialBehaviors,
+  InitialState,
+  TestHostAPI,
+} from '../types.js';
 
 interface AccountConfig {
   name: string;
@@ -79,7 +90,7 @@ function toDevicePermissionStatus(value: string): DevicePermissionStatus {
 }
 
 /** Read off the published type, so a mode added there fails to compile here. */
-type BehaviorMode = NonNullable<InitialBehaviors['permission']>;
+type BehaviorMode = NonNullable<InitialBehaviors['navigation']>;
 
 const BEHAVIOR_MODES: Record<BehaviorMode, true> = { 'approve-all': true, 'reject-all': true };
 
@@ -87,6 +98,22 @@ const BEHAVIOR_MODES: Record<BehaviorMode, true> = { 'approve-all': true, 'rejec
 function toBehaviorMode(name: string, value: string): BehaviorMode {
   if (Object.hasOwn(BEHAVIOR_MODES, value)) {
     return value as BehaviorMode;
+  }
+  throw new Error(`invalid ${name} behavior: "${value}"`);
+}
+
+/** The consent prompts take a third mode, because their answer carries a lifetime. */
+type ConsentMode = NonNullable<InitialBehaviors['permission']>;
+
+const CONSENT_MODES: Record<ConsentMode, true> = {
+  'approve-all': true,
+  'approve-once': true,
+  'reject-all': true,
+};
+
+function toConsentMode(name: string, value: string): ConsentMode {
+  if (Object.hasOwn(CONSENT_MODES, value)) {
+    return value as ConsentMode;
   }
   throw new Error(`invalid ${name} behavior: "${value}"`);
 }
@@ -110,16 +137,19 @@ function applyInitialConfig(state: HostState, config: HostConfig): void {
 
   const behaviors = config.behaviors;
   if (behaviors?.permission) {
-    state.permissionBehavior = toBehaviorMode('permission', behaviors.permission);
+    state.permissionBehavior = toConsentMode('permission', behaviors.permission);
   }
   if (behaviors?.userConfirmation) {
-    state.userConfirmationBehavior = toBehaviorMode('userConfirmation', behaviors.userConfirmation);
+    state.userConfirmationBehavior = toConsentMode('userConfirmation', behaviors.userConfirmation);
   }
   if (behaviors?.navigation) {
     state.navigationBehavior = toBehaviorMode('navigation', behaviors.navigation);
   }
   if (behaviors?.notification) {
     state.notificationBehavior = toBehaviorMode('notification', behaviors.notification);
+  }
+  if (behaviors?.resourceAllocation) {
+    state.resourceAllocationBehavior = parseResourceAllocationBehavior(behaviors.resourceAllocation);
   }
 }
 
@@ -245,8 +275,8 @@ function withIframePermissionsPolicy(
     ...callbacks,
     permissions: {
       ...rest,
-      async devicePermission(request) {
-        const response = await devicePermission(request);
+      async devicePermission(product, request) {
+        const response = await devicePermission(product, request);
         const element = iframe();
         if (element) element.allow = buildAllowAttribute(state.grantedPermissions);
         return response;
@@ -296,8 +326,31 @@ async function init(): Promise<void> {
       derivationIndex,
     );
 
+  /**
+   * Both halves of the channel, so the store can tell the host's own signing
+   * traffic from a product's statements. Registered before the responder opens,
+   * because a statement that arrives untagged is retained as a product's.
+   */
+  function markSessionTopics(minted: ResponderSession): void {
+    store.markSessionTopic(minted.sessionIdOwn);
+    store.markSessionTopic(minted.sessionIdPeer);
+  }
+
+  /**
+   * Read through `state` on every request rather than captured, so a mid-test
+   * `setResourceAllocationBehavior` applies to the next allocation — and so an
+   * account switch, which builds a fresh responder, keeps the same policy.
+   */
+  const resourcePolicy: ResourcePolicy = {
+    allows: (resource) => decideResource(state.resourceAllocationBehavior, resource),
+    record: (entry) => {
+      state.resourceAllocationLog.push({ ...entry, timestamp: Date.now() });
+    },
+  };
+
   let session = mintSession(deriveFromUri(accounts[0].uri), usernameOf(accounts[0]));
-  let responder = createSsoResponder({ store, session, resolveAccount });
+  markSessionTopics(session);
+  let responder = createSsoResponder({ store, session, resolveAccount, resourcePolicy });
   /** Signing recorded by responders retired by an account switch. */
   const retiredSigningLog: SigningLogEntry[] = [];
 
@@ -390,7 +443,10 @@ async function init(): Promise<void> {
       retiredSigningLog.push(...responder.getSigningLog());
       responder.dispose();
       session = mintSession(deriveFromUri(accounts[0].uri), usernameOf(accounts[0]));
-      responder = createSsoResponder({ store, session, resolveAccount });
+      // A switch mints fresh ids; the retired ones stay marked, so statements
+      // already in flight on them are still read as session traffic.
+      markSessionTopics(session);
+      responder = createSsoResponder({ store, session, resolveAccount, resourcePolicy });
 
       // No unwind: if activation then fails, the core has already reported the
       // drop and `getChainStatus()` reads `'disconnected'`.
@@ -432,6 +488,9 @@ async function init(): Promise<void> {
       state,
       networks: config.networks,
       responder: responderFacade,
+      store,
+      productId,
+      identitySecret: () => session.identitySecret,
       runtime,
       iframeHost: host,
       provider: (): TrUApiProductProvider => provider,
@@ -442,6 +501,27 @@ async function init(): Promise<void> {
         portProvider.dispose();
       },
     });
+
+    // `initialState.grantedPermissions` seeded the host's own set before the
+    // runtime existed. The core keeps the decision it acts on, so replay them
+    // into it now — otherwise a pre-granted permission is still prompted for.
+    //
+    // A tag the core does not know throws, and that must not take the whole
+    // host down: the seed is a plain `string[]`, so a typo here is a config
+    // mistake to report, not a reason for `window.__TEST_HOST__` to never
+    // finish booting. The tag stays in the host's own set, and the message
+    // says the core did not take it.
+    for (const tag of state.grantedPermissions) {
+      try {
+        await window.__TEST_HOST__.grantPermission(tag);
+      } catch (error) {
+        console.error(
+          `[test-host] initialState.grantedPermissions: "${tag}" was not granted in the core, ` +
+            'so the product will still be asked for it:',
+          error,
+        );
+      }
+    }
 
     console.log(
       '[test-host] Initialized:',

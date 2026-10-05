@@ -1025,3 +1025,355 @@ One consequence to be aware of: `chain: 'AssetHub'` now has an effect too. The c
 ## Upgrading
 
 Nothing to change. Set `productId` if your product signs under its own dotNS name, and add a `chain: 'Bulletin'` network if you test preimage submission.
+
+---
+
+# host-api-test-sdk 0.14.0
+
+truapi `0.18`. The core changed how it asks the host for consent, added two
+services every host has to implement, and stopped rewriting dotNS links on their
+way out to `navigateTo`.
+
+**Before you upgrade:** both sides of the wire move together, so your product
+must be on `@parity/truapi` `0.18` and boot through `@parity/truapi/sandbox`. If
+it goes through `@parity/product-sdk` instead, check first — `@parity/product-sdk-host`
+pins `@parity/truapi` `^0.17.0` as of `0.21.0`, the newest release at the time of
+writing, and a caret on a `0.x` version excludes `0.18`. Stay on `0.13.x` until a
+product-sdk release moves over.
+
+## A permission answer now has a lifetime
+
+The core used to take a yes or a no. It now takes `'AllowOnce'`, `'AllowAlways'`
+or `'Deny'`, and it acts on the difference: a lasting grant is stored and the
+product is never prompted again, a one-use grant is consumed by a single
+permission-gated operation and the next request prompts afresh.
+
+That is a real branch in your product's code — the second request after a one-use
+grant goes back through the prompt — and it was not testable before. Now it is:
+
+```ts
+test("survives being re-prompted", async ({ testHost }) => {
+  await testHost.setPermissionBehavior("approve-once");
+
+  // ... drive the product through two gated operations ...
+
+  const log = await testHost.getPermissionLog();
+  expect(log).toHaveLength(2);                      // asked each time
+  expect(log.every((e) => e.approved)).toBe(true);
+  expect(log[0].decision).toBe("AllowOnce");
+});
+```
+
+`'approve-all'` (still the default) and `'reject-all'` keep behaving as they did —
+one prompt, then the stored answer. The third mode is the new one.
+
+Log entries carry both readings. `approved` means what it always did: `false`
+only for a denial, so a one-use grant reads as an approval. `decision` is the
+lifetime itself. **If you deep-equal a whole log entry, that assertion needs the
+new field**; an assertion on `approved` or `tag` is untouched.
+
+The in-page function form takes either answer, so a test can be selective about
+lifetimes as well as verdicts:
+
+```ts
+window.__TEST_HOST__.setPermissionBehavior((request) =>
+  request.tag === "ChainSubmit" ? "AllowOnce" : "Deny",
+);
+```
+
+All of the above applies to `setUserConfirmationBehavior` too, because the core
+asks for identity and account disclosures through a review that keeps its
+lifetime — a second entry point, `confirmPermission`, which the host now serves.
+One behavior answers both, so you set a policy once. `lifetimeAsked` on the log
+entry says which way the core asked.
+
+## `navigateTo`: dotNS links pass through, external URLs are gated
+
+Two changes, and the first one will break an assertion if you have it.
+
+A dotNS link is no longer rewritten. `polkadot://foo.dot` reaches the host as
+`polkadot://foo.dot` — where it used to arrive as `https://foo.dot` — because the
+core now treats the dotNS schemes as app handoffs for the host's own URL handler
+rather than web addresses. `dot://foo.dot` is normalized to the `polkadot://`
+spelling. If a test asserts on `getNavigationLog()[n].url` for such a URL, change
+what it expects.
+
+Second: an external URL is now gated by a new device permission, `OpenUrl`. It
+prompts on first use, and under a denial `navigateTo('https://…')` fails with
+`PermissionDenied` and never reaches the navigation log at all:
+
+```ts
+await testHost.setPermissionBehavior("reject-all");
+
+// Refused, and not logged as a navigation.
+expect(await product.navigateTo("https://example.com/page")).toMatchObject({
+  ok: false,
+  error: "PermissionDenied",
+});
+
+// A dotNS link is not gated, so it still arrives.
+await product.navigateTo("polkadot://ok.dot");
+expect(await testHost.getNavigationLog()).toHaveLength(1);
+```
+
+The grant is device-wide rather than per-host, so approving it once covers every
+later URL. Worth knowing because the generated doc on `navigateTo` says
+`mailto:` and `tel:` consume no grant — as far as this host can observe, only the
+dotNS pair behaves that way; a `mailto:` URL goes through `OpenUrl` like any
+other.
+
+## Two new services the host now answers
+
+**`localStorage.subscribe`.** The core's storage trait gained a subscription:
+your product can watch one key and get its current value, then every later write
+or clear. The host serves it off the same in-memory map product storage already
+used — which means a test's own `seedProductStorage(key, value)` and
+`clearProductStorage()` reach a subscribed product exactly as the product's own
+writes do. A cleared key arrives as an absent value; the stream stays open.
+
+**`worker.beginOperation` / `endOperation`.** How a `Worker` product tells the
+core it has work pending, so the runtime is held up until it finishes. The host
+records them rather than acting on them, and hands you the record:
+
+```ts
+const open = await testHost.getOpenOperations();
+expect(open).toEqual([]);           // nothing is holding the runtime up
+```
+
+`getOpenOperations()` is the oracle for a product leaking its own runtime —
+anything still listed after the work should have finished was never ended.
+`getOperationLog()` is every operation in the order opened, with `endedAt` set
+once closed, and `clearOperationLog()` drops the log while leaving open
+operations endable. Nothing is ever refused: a real host's `TooManyOpen` is
+back-pressure, and a test host imposing its own limit would fail products for
+reasons production never reproduces.
+
+## The statement store works again
+
+This one is a regression fix, and it goes back to 0.13.0.
+
+When the host moved onto the TrUAPI core, statement traffic moved with it — onto
+the in-page People loopback that also carries signing. Three test controls were
+dropped in that move and never replaced: `getSubmittedStatements`,
+`injectStatement` and `clearStatements`. What took over was a relay rather than a
+store, and it showed in two ways. A submitted statement reached the SSO responder
+and stopped — no subscriber ever got it. And a subscribe got an id and nothing
+else, where the protocol promises a historical dump first; that is what
+`isComplete` on a subscription item marks. So seeding a statement before the
+product subscribed lost it, and seeding after was a race.
+
+All of it is back, and the store is a store:
+
+```ts
+// Seeded first. The product has not subscribed yet, and does not have to have —
+// a subscription opened later is replayed everything that matches.
+await testHost.injectStatement({ topics: [TOPIC], data: "0xdead" });
+
+const frame = testHost.productFrame();
+await frame.getByRole("button", { name: "Watch topic" }).click();
+await expect(frame.getByText("0xdead")).toBeVisible();
+
+// And the other direction: what did the product publish?
+const submitted = await testHost.getSubmittedStatements();
+expect(submitted[0].data).toBe("0xcafe");
+```
+
+`getStatements()` is everything the store holds, `getSubmittedStatements()` is
+the `fromProduct` subset, and `clearStatements()` wipes the retained set while
+leaving live subscriptions open.
+
+Two differences from the pre-0.13 version, both forced by the core being real
+now. An injected statement is **signed for you** with the active session
+identity — the core validates the proof and silently drops an unproven statement,
+so `injectStatement` takes `{ topics, data }` rather than a raw statement. And
+the host's **own signing traffic is excluded** from the log and from delivery: it
+rides the same store, so without that exclusion every read would be a stream of
+encrypted session frames, and a re-subscribing session would be replayed stale
+signing requests. `getSigningLog()` is still the oracle for signing.
+
+One gotcha: identical topics, data and proof encode to identical bytes, and the
+core treats a repeat as a duplicate. Vary `data` when a test needs two distinct
+deliveries.
+
+## Upgrading
+
+Move your product to truapi `0.18` first — or stay here until product-sdk does.
+Then, in your suite:
+
+- Change any expectation on a dotNS `navigateTo` URL from the `https://` form to
+  `polkadot://`.
+- If a test denies permissions and expects an external navigation to be logged,
+  it no longer is.
+- If a test deep-equals a permission or confirmation log entry, add `decision`
+  (and `lifetimeAsked` for confirmations).
+- If you worked around the missing statement-store controls — or parked a test
+  because of them — pick them back up.
+
+Everything else is additive.
+
+---
+
+# host-api-test-sdk 0.15.0
+
+## `getSigningLog()` was empty and the API was not broken
+
+Reported from a product-sdk migration: `signRaw()` succeeded, and
+`getSigningLog()`, `getUserConfirmationLog()` and `getPermissionLog()` were all
+empty afterwards.
+
+That is what `AutoSigning` does. The capability hands the core the product's
+subtree secret, so the core signs in its own worker — no SSO round trip, no host
+callback, nothing to log. The host cannot observe those signatures; it gave away
+the key.
+
+So a suite that asserts on signing has to decline the grant:
+
+```ts
+createTestHostFixture({
+  productUrl: "http://localhost:3000",
+  behaviors: { resourceAllocation: { AutoSigning: false } },
+});
+```
+
+Signing then goes back through the host and lands in the logs again. The record
+form grants anything it does not mention, so `StatementStoreAllowance` and
+`BulletinAllowance` are untouched and `createProofAuthorized` keeps working.
+`'approve-all'` (the default) and `'reject-all'` also work, and in-page you can
+pass a function. Use the boot option rather than `setResourceAllocationBehavior()`
+when the product asks at startup — by then the grant is made.
+
+`getResourceAllocationLog()` shows what was asked and what was answered, so an
+empty signing log now has an entry in front of it explaining why.
+
+## `revokePermission()` did not revoke
+
+Found while comparing notes on the above. It deleted the tag from the host's own
+set. The core keeps its own authorization store, and that is the one it acts on —
+so a revoked permission kept working, nothing was logged, and
+`getGrantedPermissions()` reported a state the core would not honour. Any test
+that revoked and expected a re-prompt was asserting nothing.
+
+Both `grantPermission()` and `revokePermission()` now write the core's decision,
+and **both are `Promise<void>`**. The fixture already declared them async; code
+driving `window.__TEST_HOST__` directly needs to `await` them.
+
+```ts
+await testHost.revokePermission("ChainSubmit");
+await testHost.setPermissionBehavior("reject-all");
+// the next signing attempt is asked, refused, and fails
+```
+
+Revoking writes *undetermined*, not denied — it means "ask again", and the
+behavior decides the answer.
+
+Two smaller ones fell out of that. A grant the core could not store used to fail
+inside a `catch` that only logged, so an unknown tag sat in
+`getGrantedPermissions()` and nowhere else; unknown tags now reject. And `Remote`
+is stored under its domain list, so it takes one:
+`grantPermission("Remote", { domains: ["example.dot"] })`.
+
+## Also in 0.15.0
+
+- **Product storage by the key your product used.** `getProductStorage()` is
+  keyed by the namespaced form, and suffix-matching it breaks when a local key
+  contains a colon. `getProductStorageValue("mykey")` and
+  `getProductStorageEntries()` match exactly.
+- **The package ships its CHANGELOG.** `files` was `["dist"]`.
+- **`TRUAPI_WIRE_SCHEMA_HASH`**, exported from the package root. The package
+  version tells you what the JS codecs were built against, not what the vendored
+  `.wasm` speaks. The build fails if the two drift.
+- **An account switch is observable by the product** via
+  `account.connectionStatusSubscribe()` — `Disconnected` then `Connected`, no
+  reload needed. Do not gate on `waitForConnection()` afterwards: it tracks the
+  product connection and only moves when a frame arrives, so it hangs until the
+  product next talks. `getChainStatus()` is the host session.
+- **`pnpm test:integration` rebuilds the host bundle**, so local runs stop
+  testing the previous build. Contributors only; CI always built first.
+
+## Upgrading
+
+Await `grantPermission()` and `revokePermission()` if you call them on
+`window.__TEST_HOST__` directly. Otherwise nothing to change — `'approve-all'`
+stays the default. Add the boot option to any suite that asserts on signing.
+
+---
+
+# host-api-test-sdk 0.16.0
+
+## The core moves to truapi 0.23
+
+`@parity/truapi` and `@parity/truapi-host` go from `0.18.0` to `0.23.0`, and
+`@parity/truapi-provider` from `0.2.1` to `0.3.1`. That is the line
+`@parity/product-sdk-host` `0.24.0` is on, so a product on the current
+product-sdk and this host agree again.
+
+**Your product has to be on truapi `0.23` too.** Since `0.22` a product-account
+transaction says which contacts its call names, so the host can swap them for
+accounts, and that list is on the wire. A product built on an earlier truapi
+sends a `createTransaction` the core cannot decode. If you build the payload by
+hand, a call that names nobody passes an empty list:
+
+```ts
+api.signing.createTransaction({
+  signer,
+  genesisHash,
+  callData,
+  extensions,
+  txExtVersion: 0,
+  contacts: [],
+});
+```
+
+## The permission log says who asked
+
+The core now tells the host which product a permission prompt is for, and the
+log keeps it:
+
+```ts
+const log = await testHost.getPermissionLog();
+// [{ productId: "myapp.dot", tag: "ChainSubmit", approved: true, decision: "AllowAlways", ... }]
+```
+
+If a test deep-equals a whole entry, add the field.
+
+## Asking for another product's account now goes to the network
+
+`signRaw`, `signPayload` and `createTransaction` still refuse an account
+belonging to another product with `PermissionDenied` — unless that product's
+dotNS manifest grants yours `context`. The core reads the manifest from Asset Hub
+before it refuses, and by default that is the real Paseo endpoint. A suite that
+asserts the refusal and should stay off the network can point Asset Hub nowhere:
+
+```ts
+createTestHostFixture({
+  productUrl: "http://localhost:3000",
+  networks: [{ ...PASEO_ASSET_HUB, rpcUrl: "ws://127.0.0.1:9" }],
+});
+```
+
+## Also in 0.16.0
+
+- **`peopl`, `dim2` and `stash` skip remote prompts.** The core grants those
+  products every remote permission without asking. With one of them as
+  `productId`, nothing reaches the permission log and `'reject-all'` refuses
+  nothing. Device permissions are still asked.
+- **No contacts.** The host has no contact picker, so `contacts.pick` answers
+  `Unsupported`, and a transaction that names a contact is refused as
+  `NotSupported` before anything is signed.
+- **`txExtVersion` is still ignored.** truapi `0.23` gives it a meaning: a
+  non-zero value asks for a V5 transaction, and so does `0` on a runtime whose
+  version-0 extensions include `VerifyMultiSignature`. The in-page signer cannot
+  build V5 without the runtime's metadata, so it returns a signed V4 for every
+  value.
+- **Confirmation reviews name the calling product.** If an in-page
+  `setUserConfirmationBehavior` function reads the review, the product-account
+  `SignPayload` and `CreateTransaction` reviews now wrap what they review:
+  `r.value.value.account` becomes `r.value.value.request.account`.
+- **The core's ring-VRF module is served.** It moved out of the main `.wasm`
+  into a file the core fetches on its own. Nothing to do on your side.
+
+## Upgrading
+
+Move the product to truapi `0.23` (product-sdk-host `0.24.0`). Add `productId`
+to any whole-entry permission-log assertion, and follow the new review shape in
+any confirmation behavior function that reads one. Otherwise nothing changes.
